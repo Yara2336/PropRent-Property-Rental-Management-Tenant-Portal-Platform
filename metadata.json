@@ -1,0 +1,6 @@
+{
+  "name": "PropRent",
+  "description": "Multi-role Property Rental Management Platform connecting administrators, property owners, property managers, tenants, and maintenance contractors.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

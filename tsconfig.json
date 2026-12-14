@@ -19,6 +19,9 @@
     "paths": {
       "@/*": [
         "./*"
+      ],
+      "better-sqlite3": [
+        "./server/sqlite-compat.ts"
       ]
     },
     "allowImportingTsExtensions": true,

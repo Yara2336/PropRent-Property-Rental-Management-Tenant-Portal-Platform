@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type Database from 'better-sqlite3';
+import type Database from './sqlite-compat.ts';
 import pg from 'pg';
 
 export type DbDialect = 'sqlite' | 'postgres';
@@ -453,11 +453,11 @@ export async function acquirePgAdvisoryXactLock(
 }
 
 /**
- * Wraps a synchronous `better-sqlite3` Database instance in a Promise-based
+ * Wraps a synchronous SQLite `Database` instance in a Promise-based
  * `AsyncDatabase` interface with serialized transaction locking and
  * `AsyncLocalStorage` propagation.
  */
-export function createSqliteAsyncDb(database: Database.Database): AsyncDatabase {
+export function createSqliteAsyncDb(database: Database): AsyncDatabase {
   const txStorage = new AsyncLocalStorage<DbExecutor>();
   let queueTail: Promise<void> = Promise.resolve();
   let savepointCounter = 0;

@@ -1475,39 +1475,44 @@ apiRouter.post(
   asyncHandler(async (req: Request, res: Response) => {
     const unitId = Number(req.params.id);
     const user = req.authUser!;
-    const unit = await asyncDb.get<{ property_id: number }>('SELECT property_id FROM "Unit" WHERE id = ?', unitId);
-    if (!unit || !(await canManageProperty(user, unit.property_id))) {
-      res.status(403).json({ error: 'Access denied.' });
-      return;
-    }
-
     const { title, media_type, url, is_primary } = req.body ?? {};
-    if (!title || !url || !isSafeUrl(String(url))) {
-      res.status(400).json({ error: 'Valid title and safe media URL are required.' });
-      return;
-    }
 
-    const mediaId = await asyncDb.transaction(async (tx) => {
-      if (is_primary) {
-        await tx.run('UPDATE "ListingMedia" SET is_primary = 0 WHERE unit_id = ?', unitId);
-      }
-      const nextOrderRow = await tx.get<{ n: number }>(
-        'SELECT COALESCE(MAX(sort_order), 0) + 1 as n FROM "ListingMedia" WHERE unit_id = ?',
-        unitId
-      );
-      const nextOrder = nextOrderRow?.n ?? 1;
-      const ins = await tx.insert(
-        `INSERT INTO "ListingMedia" (unit_id, title, media_type, url, is_primary, sort_order)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        unitId,
-        String(title).trim(),
-        media_type || 'image',
-        String(url).trim(),
-        is_primary ? 1 : 0,
-        nextOrder
-      );
-      return Number(ins.lastInsertRowid);
-    });
+    const mediaId = await asyncDb.transaction(
+      async (tx) => {
+        const unit = await tx.get<{ property_id: number }>(
+          `SELECT property_id FROM "Unit" WHERE id = ?${forUpdateClause(tx)}`,
+          unitId
+        );
+        if (!unit || !(await canManageProperty(user, unit.property_id, tx))) {
+          throw new ReservationError(403, 'Access denied.');
+        }
+
+        if (!title || !url || !isSafeUrl(String(url))) {
+          throw new ReservationError(400, 'Valid title and safe media URL are required.');
+        }
+
+        if (is_primary) {
+          await tx.run('UPDATE "ListingMedia" SET is_primary = 0 WHERE unit_id = ?', unitId);
+        }
+        const nextOrderRow = await tx.get<{ n: number }>(
+          'SELECT COALESCE(MAX(sort_order), 0) + 1 as n FROM "ListingMedia" WHERE unit_id = ?',
+          unitId
+        );
+        const nextOrder = Number(nextOrderRow?.n ?? 1);
+        const ins = await tx.insert(
+          `INSERT INTO "ListingMedia" (unit_id, title, media_type, url, is_primary, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          unitId,
+          String(title).trim(),
+          media_type || 'image',
+          String(url).trim(),
+          is_primary ? 1 : 0,
+          nextOrder
+        );
+        return Number(ins.lastInsertRowid);
+      },
+      { immediate: true }
+    );
 
     res.status(201).json({ id: mediaId });
   })
@@ -3679,65 +3684,75 @@ apiRouter.patch(
   asyncHandler(async (req: Request, res: Response) => {
     const ticketId = Number(req.params.id);
     const user = req.authUser!;
-    if (!(await canAccessTicket(user, ticketId))) {
-      res.status(403).json({ error: 'Access denied.' });
-      return;
-    }
 
-    const existing = await asyncDb.get<any>('SELECT * FROM "MaintenanceTicket" WHERE id = ?', ticketId);
-    if (!existing) {
-      res.status(404).json({ error: 'Ticket not found.' });
-      return;
-    }
+    const result = await asyncDb.transaction(
+      async (tx) => {
+        if (!(await canAccessTicket(user, ticketId, tx))) {
+          throw new ReservationError(403, 'Access denied.');
+        }
 
-    const nextStatus = req.body?.status ?? existing.status;
-    const nextPriority = req.body?.priority ?? existing.priority;
-    const note = req.body?.note ? String(req.body.note).trim() : `Status changed to ${nextStatus}.`;
-    const nowTs = nowUtcSql();
+        const existing = await tx.get<any>(
+          `SELECT * FROM "MaintenanceTicket" WHERE id = ?${forUpdateClause(tx)}`,
+          ticketId
+        );
+        if (!existing) {
+          throw new ReservationError(404, 'Ticket not found.');
+        }
 
-    await asyncDb.transaction(async (tx) => {
-      await tx.run(
-        `UPDATE "MaintenanceTicket" SET status = ?, priority = ?, updated_at = ? WHERE id = ?`,
-        nextStatus,
-        nextPriority,
-        nowTs,
-        ticketId
-      );
+        const nextStatus = req.body?.status ?? existing.status;
+        const nextPriority = req.body?.priority ?? existing.priority;
+        const note = req.body?.note ? String(req.body.note).trim() : `Status changed to ${nextStatus}.`;
+        const nowTs = nowUtcSql();
 
-      if (nextStatus !== existing.status) {
         await tx.run(
-          `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
-           VALUES (?, ?, ?, ?, ?)`,
-          ticketId,
-          user.id,
-          existing.status,
+          `UPDATE "MaintenanceTicket" SET status = ?, priority = ?, updated_at = ? WHERE id = ?`,
           nextStatus,
-          note
+          nextPriority,
+          nowTs,
+          ticketId
         );
 
-        await createNotification(
+        if (nextStatus !== existing.status) {
+          await tx.run(
+            `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
+             VALUES (?, ?, ?, ?, ?)`,
+            ticketId,
+            user.id,
+            existing.status,
+            nextStatus,
+            note
+          );
+
+          await createNotification(
+            {
+              recipientId: existing.tenant_id,
+              title: `Ticket ${existing.ticket_number} Updated`,
+              body: `Status changed from ${existing.status} to ${nextStatus}.`,
+              category: 'Maintenance',
+              relatedEntityType: 'MaintenanceTicket',
+              relatedEntityId: ticketId,
+            },
+            tx
+          );
+        }
+
+        await logAudit(
           {
-            recipientId: existing.tenant_id,
-            title: `Ticket ${existing.ticket_number} Updated`,
-            body: `Status changed from ${existing.status} to ${nextStatus}.`,
-            category: 'Maintenance',
-            relatedEntityType: 'MaintenanceTicket',
-            relatedEntityId: ticketId,
+            actorId: user.id,
+            action: 'TICKET_UPDATED',
+            entityType: 'MaintenanceTicket',
+            entityId: ticketId,
+            summary: `Updated ticket ${existing.ticket_number} (${nextStatus}, ${nextPriority}).`,
           },
           tx
         );
-      }
-    });
 
-    await logAudit({
-      actorId: user.id,
-      action: 'TICKET_UPDATED',
-      entityType: 'MaintenanceTicket',
-      entityId: ticketId,
-      summary: `Updated ticket ${existing.ticket_number} (${nextStatus}, ${nextPriority}).`,
-    });
+        return { ok: true };
+      },
+      { immediate: true }
+    );
 
-    res.json({ ok: true });
+    res.json(result);
   })
 );
 
@@ -3915,84 +3930,111 @@ apiRouter.patch(
   asyncHandler(async (req: Request, res: Response) => {
     const woId = Number(req.params.id);
     const user = req.authUser!;
-    if (!(await canAccessWorkOrder(user, woId))) {
-      res.status(403).json({ error: 'Access denied to this work order.' });
-      return;
-    }
-
-    const wo = await asyncDb.get<any>('SELECT * FROM "WorkOrder" WHERE id = ?', woId);
-    if (!wo) {
-      res.status(404).json({ error: 'Work order not found.' });
-      return;
-    }
-    if (user.role_name === 'Contractor' && wo.contractor_id !== user.id) {
-      res.status(403).json({ error: 'Contractors can only update their own assigned work orders.' });
-      return;
-    }
-
     const { status, actual_cost, completion_notes } = req.body ?? {};
-    const nextStatus = status ?? wo.status;
-    const completedAt = nextStatus === 'Completed' ? nowUtcSql() : wo.completed_at;
-    const ticket = await asyncDb.get<any>('SELECT * FROM "MaintenanceTicket" WHERE id = ?', wo.ticket_id);
-    const nowTs = nowUtcSql();
 
-    await asyncDb.transaction(async (tx) => {
-      await tx.run(
-        `UPDATE "WorkOrder" SET status = ?, actual_cost = ?, completion_notes = ?, completed_at = ? WHERE id = ?`,
-        nextStatus,
-        actual_cost !== undefined ? Number(actual_cost) : wo.actual_cost,
-        completion_notes !== undefined ? String(completion_notes).trim() : wo.completion_notes,
-        completedAt,
-        woId
-      );
+    const result = await asyncDb.transaction(
+      async (tx) => {
+        if (!(await canAccessWorkOrder(user, woId, tx))) {
+          throw new ReservationError(403, 'Access denied to this work order.');
+        }
 
-      let mappedTicketStatus = ticket.status;
-      if (nextStatus === 'Accepted' || nextStatus === 'In Progress') {
-        mappedTicketStatus = 'In Progress';
-      } else if (nextStatus === 'Completed') {
-        mappedTicketStatus = 'Completed';
-      }
-
-      if (mappedTicketStatus !== ticket.status) {
-        await tx.run(
-          `UPDATE "MaintenanceTicket" SET status = ?, updated_at = ? WHERE id = ?`,
-          mappedTicketStatus,
-          nowTs,
-          ticket.id
+        const woMeta = await tx.get<{ ticket_id: number }>(
+          'SELECT ticket_id FROM "WorkOrder" WHERE id = ?',
+          woId
         );
+        if (!woMeta) {
+          throw new ReservationError(404, 'Work order not found.');
+        }
+
+        // Canonical lock order: parent MaintenanceTicket -> child WorkOrder
+        const ticket = await tx.get<any>(
+          `SELECT * FROM "MaintenanceTicket" WHERE id = ?${forUpdateClause(tx)}`,
+          woMeta.ticket_id
+        );
+        if (!ticket) {
+          throw new ReservationError(404, 'Ticket not found.');
+        }
+
+        const wo = await tx.get<any>(
+          `SELECT * FROM "WorkOrder" WHERE id = ?${forUpdateClause(tx)}`,
+          woId
+        );
+        if (!wo) {
+          throw new ReservationError(404, 'Work order not found.');
+        }
+        if (user.role_name === 'Contractor' && wo.contractor_id !== user.id) {
+          throw new ReservationError(403, 'Contractors can only update their own assigned work orders.');
+        }
+
+        const nextStatus = status ?? wo.status;
+        const completedAt = nextStatus === 'Completed' ? nowUtcSql() : wo.completed_at;
+        const nowTs = nowUtcSql();
+
         await tx.run(
-          `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
-           VALUES (?, ?, ?, ?, ?)`,
-          ticket.id,
-          user.id,
-          ticket.status,
-          mappedTicketStatus,
-          completion_notes ? String(completion_notes).trim() : `Work Order ${wo.work_order_number} marked ${nextStatus}.`
+          `UPDATE "WorkOrder" SET status = ?, actual_cost = ?, completion_notes = ?, completed_at = ? WHERE id = ?`,
+          nextStatus,
+          actual_cost !== undefined ? Number(actual_cost) : wo.actual_cost,
+          completion_notes !== undefined ? String(completion_notes).trim() : wo.completion_notes,
+          completedAt,
+          woId
         );
 
-        await createNotification(
+        let mappedTicketStatus = ticket.status;
+        if (nextStatus === 'Accepted' || nextStatus === 'In Progress') {
+          mappedTicketStatus = 'In Progress';
+        } else if (nextStatus === 'Completed') {
+          mappedTicketStatus = 'Completed';
+        }
+
+        if (mappedTicketStatus !== ticket.status) {
+          await tx.run(
+            `UPDATE "MaintenanceTicket" SET status = ?, updated_at = ? WHERE id = ?`,
+            mappedTicketStatus,
+            nowTs,
+            ticket.id
+          );
+          await tx.run(
+            `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
+             VALUES (?, ?, ?, ?, ?)`,
+            ticket.id,
+            user.id,
+            ticket.status,
+            mappedTicketStatus,
+            completion_notes
+              ? String(completion_notes).trim()
+              : `Work Order ${wo.work_order_number} marked ${nextStatus}.`
+          );
+
+          await createNotification(
+            {
+              recipientId: ticket.tenant_id,
+              title: `Maintenance Update (${ticket.ticket_number})`,
+              body: `Work Order ${wo.work_order_number} is now ${nextStatus}.`,
+              category: 'Maintenance',
+              relatedEntityType: 'MaintenanceTicket',
+              relatedEntityId: ticket.id,
+            },
+            tx
+          );
+        }
+
+        await logAudit(
           {
-            recipientId: ticket.tenant_id,
-            title: `Maintenance Update (${ticket.ticket_number})`,
-            body: `Work Order ${wo.work_order_number} is now ${nextStatus}.`,
-            category: 'Maintenance',
-            relatedEntityType: 'MaintenanceTicket',
-            relatedEntityId: ticket.id,
+            actorId: user.id,
+            action: 'WORK_ORDER_UPDATED',
+            entityType: 'WorkOrder',
+            entityId: woId,
+            summary: `Updated Work Order ${wo.work_order_number} to ${nextStatus}.`,
           },
           tx
         );
-      }
-    });
 
-    await logAudit({
-      actorId: user.id,
-      action: 'WORK_ORDER_UPDATED',
-      entityType: 'WorkOrder',
-      entityId: woId,
-      summary: `Updated Work Order ${wo.work_order_number} to ${nextStatus}.`,
-    });
+        return { ok: true };
+      },
+      { immediate: true }
+    );
 
-    res.json({ ok: true });
+    res.json(result);
   })
 );
 

@@ -1,5 +1,6 @@
-import Database from 'better-sqlite3';
+import type Database from 'better-sqlite3';
 import fs from 'fs';
+import { createRequire } from 'node:module';
 import path from 'path';
 import pg from 'pg';
 import {
@@ -610,12 +611,49 @@ export function resolveDbClient(env: NodeJS.ProcessEnv = process.env): DbDialect
   );
 }
 
+function normalizeCaCertificatePem(rawInput: string): string {
+  const unescaped = rawInput
+    .trim()
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n');
+
+  const matches = [
+    ...unescaped.matchAll(
+      /-----BEGIN (CERTIFICATE|TRUSTED CERTIFICATE)-----([\s\S]*?)-----END \1-----/g
+    ),
+  ];
+
+  if (matches.length === 0) {
+    if (unescaped.includes('-----BEGIN ')) {
+      throw new Error(
+        '[PropRent DB ERROR] Invalid PEM certificate in PG_CA_CERT: missing matching END marker.'
+      );
+    }
+    return unescaped;
+  }
+
+  return matches
+    .map((match) => {
+      const label = match[1];
+      const body = match[2].replace(/\s+/g, '');
+      if (!body || !/^[A-Za-z0-9+/=]+$/.test(body)) {
+        throw new Error(
+          `[PropRent DB ERROR] Invalid PEM certificate body in PG_CA_CERT for ${label}.`
+        );
+      }
+      const wrappedLines = (body.match(/.{1,64}/g) ?? []).join('\n');
+      return `-----BEGIN ${label}-----\n${wrappedLines}\n-----END ${label}-----`;
+    })
+    .join('\n');
+}
+
 function readCaCertificate(rawCa: string): string {
   const trimmed = rawCa.trim();
-  if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
-    return trimmed;
-  }
-  return fs.readFileSync(path.resolve(process.cwd(), trimmed), 'utf8');
+  const content = trimmed.includes('-----BEGIN ')
+    ? trimmed
+    : fs.readFileSync(path.resolve(process.cwd(), trimmed), 'utf8');
+  return normalizeCaCertificatePem(content);
 }
 
 export function buildPgPoolConfig(env: NodeJS.ProcessEnv = process.env): pg.PoolConfig {
@@ -685,8 +723,10 @@ function createConfiguredAsyncDb(): AsyncDatabase {
     return createPostgresAsyncDb(pool);
   }
 
+  const require = createRequire(import.meta.url);
+  const SqliteDatabase = require('better-sqlite3') as typeof Database;
   const dbPath = path.resolve(process.cwd(), 'proprent.db');
-  const sqlite = new Database(dbPath);
+  const sqlite = new SqliteDatabase(dbPath);
   sqlite.pragma('foreign_keys = ON');
   sqlite.pragma('journal_mode = WAL');
   sqlite.pragma('busy_timeout = 5000');

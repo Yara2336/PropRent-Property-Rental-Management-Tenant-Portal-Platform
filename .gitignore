@@ -3,6 +3,7 @@ node_modules/
 
 # Build and test outputs
 dist/
+dist-server/
 build/
 coverage/
 

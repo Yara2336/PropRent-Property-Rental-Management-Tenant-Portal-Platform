@@ -303,7 +303,7 @@ export async function seedInitialData(database: AsyncDatabase = asyncDb): Promis
     await tx.run(insertSignerSql, lease2Id, tenant2Id, 'Liam Patel', 'liam.patel@tenant.io', 'Tenant', 'Signed', '2026-04-20 10:15:00');
     await tx.run(insertSignerSql, lease2Id, owner1Id, 'Marcus Hale', 'marcus.hale@proprent.io', 'Landlord', 'Signed', '2026-04-20 11:40:00');
     await tx.run(insertSignerSql, lease3Id, tenant3Id, 'Nina Rodriguez', 'nina.rodriguez@tenant.io', 'Tenant', 'Signed', '2026-02-14 09:30:00');
-    await tx.run(insertSignerSql, lease3Id, manager2Id, 'Sarah Okonkwo', 'sarah.okonkwo@proprent.io', 'Manager', 'Pending', null);
+    await tx.run(insertSignerSql, lease3Id, manager2Id, 'Sarah Okonkwo', 'sarah.okonkwo@proprent.io', 'Manager', 'Signed', '2026-02-14 11:15:00');
 
     // 9. Document
     const insertDocSql = `INSERT INTO "Document" (title, category, file_url, file_size, user_id, lease_id, uploaded_by)

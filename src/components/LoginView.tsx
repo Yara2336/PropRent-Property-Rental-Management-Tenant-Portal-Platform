@@ -7,6 +7,7 @@ import { SafeImage } from './StatusText.tsx';
 
 interface LoginViewProps {
   initialInvite?: { token: string; email: string } | null;
+  initialMode?: 'signin' | 'activate';
   onInviteConsumed?: () => void;
   onAuthenticated: (user: AuthUser) => void;
   onBackToPublic?: () => void;
@@ -35,12 +36,15 @@ function parseInviteInput(raw: string): { token: string; email?: string } {
 
 export function LoginView({
   initialInvite = null,
+  initialMode = 'signin',
   onInviteConsumed,
   onAuthenticated,
   onBackToPublic,
 }: LoginViewProps) {
   const { lang, toggleLang, t, trValue } = useI18n();
-  const [mode, setMode] = useState<AuthMode>(() => (initialInvite ? 'activate' : 'signin'));
+  const [mode, setMode] = useState<AuthMode>(() =>
+    initialInvite || initialMode === 'activate' ? 'activate' : 'signin'
+  );
   
   // Form state
   const [email, setEmail] = useState(() => initialInvite?.email || '');
@@ -61,8 +65,12 @@ export function LoginView({
       if (initialInvite.token) setInviteToken(initialInvite.token);
       setError(null);
       setInfoMessage(null);
+    } else if (initialMode) {
+      setMode(initialMode);
+      setError(null);
+      setInfoMessage(null);
     }
-  }, [initialInvite]);
+  }, [initialInvite, initialMode]);
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();

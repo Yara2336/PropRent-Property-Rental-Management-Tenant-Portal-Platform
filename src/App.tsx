@@ -134,6 +134,7 @@ export default function App() {
     consumeInviteFromLocationHash()
   );
   const [showLogin, setShowLogin] = useState<boolean>(() => pendingInvite !== null);
+  const [loginMode, setLoginMode] = useState<'signin' | 'activate'>('signin');
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [navPropertyId, setNavPropertyId] = useState<number | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState<number>(0);
@@ -178,6 +179,7 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setPendingInvite(null);
+    setLoginMode('signin');
     setShowLogin(false);
     setActiveSection('dashboard');
     setNavPropertyId(null);
@@ -188,21 +190,31 @@ export default function App() {
       return (
         <LoginView
           initialInvite={pendingInvite}
+          initialMode={pendingInvite ? 'activate' : loginMode}
           onInviteConsumed={() => setPendingInvite(null)}
           onAuthenticated={(authUser) => {
             setUser(authUser);
             setPendingInvite(null);
+            setLoginMode('signin');
             setShowLogin(false);
             setActiveSection('dashboard');
           }}
           onBackToPublic={() => {
             setPendingInvite(null);
+            setLoginMode('signin');
             setShowLogin(false);
           }}
         />
       );
     }
-    return <PublicPortalView onOpenLogin={() => setShowLogin(true)} />;
+    return (
+      <PublicPortalView
+        onOpenLogin={(mode = 'signin') => {
+          setLoginMode(mode);
+          setShowLogin(true);
+        }}
+      />
+    );
   }
 
   const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(user.role_name));

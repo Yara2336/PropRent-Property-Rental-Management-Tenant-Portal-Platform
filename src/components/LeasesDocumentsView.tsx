@@ -112,13 +112,13 @@ export function LeasesDocumentsView({ user }: LeasesDocumentsViewProps) {
     setError(null);
     setInfoMessage(null);
     try {
-      const res = await apiRequest<{ notified_count: number }>(`/leases/${leaseId}/remind-signers`, {
+      const res = await apiRequest<{ ok: boolean; reminded_count: number }>(`/leases/${leaseId}/remind-signers`, {
         method: 'POST',
       });
       setInfoMessage(
         lang === 'ar'
-          ? `تم إرسال تذكير التوقيع إلى ${res.notified_count} طرف/أطراف بانتظار التوقيع.`
-          : `Signature reminder sent to ${res.notified_count} pending signer(s).`
+          ? `تم إرسال تذكير التوقيع إلى ${res.reminded_count} طرف/أطراف بانتظار التوقيع.`
+          : `Signature reminder sent to ${res.reminded_count} pending signer(s).`
       );
     } catch (err: any) {
       setError(err?.message || 'Failed to send signature reminders.');

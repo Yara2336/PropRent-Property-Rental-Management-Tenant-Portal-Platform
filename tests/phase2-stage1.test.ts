@@ -677,7 +677,265 @@ test('Isolated PropRent Stage 1 SQLite & Postgres Schema / Config / Concurrency 
   const payStatuses = [pay1.status, pay2.status].sort();
   assert.deepEqual(payStatuses, [201, 400]);
 
+  // Verify Postgres FOR UPDATE query translation for the 3 fixed concurrency-critical routes
+  const unitLockPg = translateSqlitePlaceholdersToPg(
+    `SELECT property_id FROM "Unit" WHERE id = ?${forUpdateClause({ dialect: 'postgres' } as any)}`,
+    1
+  );
+  assert.equal(unitLockPg.text, 'SELECT property_id FROM "Unit" WHERE id = $1 FOR UPDATE');
+
+  const ticketLockPg = translateSqlitePlaceholdersToPg(
+    `SELECT * FROM "MaintenanceTicket" WHERE id = ?${forUpdateClause({ dialect: 'postgres' } as any)}`,
+    1
+  );
+  assert.equal(ticketLockPg.text, 'SELECT * FROM "MaintenanceTicket" WHERE id = $1 FOR UPDATE');
+
+  const woLockPg = translateSqlitePlaceholdersToPg(
+    `SELECT * FROM "WorkOrder" WHERE id = ?${forUpdateClause({ dialect: 'postgres' } as any)}`,
+    1
+  );
+  assert.equal(woLockPg.text, 'SELECT * FROM "WorkOrder" WHERE id = $1 FOR UPDATE');
+
+  // Fix 3 test: POST /api/units/:id/media transaction + Unit lock prevents duplicate primary & sort_order
+  const mediaUnauthorized = await api(
+    'POST',
+    `/units/${vacantUnit.id}/media`,
+    { title: 'Hack Photo', url: '/img/a.jpg', is_primary: true },
+    newTenantToken
+  );
+  assert.equal(mediaUnauthorized.status, 403);
+
+  const mediaMissingUnit = await api(
+    'POST',
+    '/units/999999/media',
+    { title: 'Missing Unit', url: '/img/a.jpg', is_primary: true },
+    adminToken
+  );
+  assert.equal(mediaMissingUnit.status, 403);
+
+  const mediaUnsafeUrl = await api(
+    'POST',
+    `/units/${vacantUnit.id}/media`,
+    { title: 'Unsafe', url: 'javascript:alert(1)', is_primary: false },
+    adminToken
+  );
+  assert.equal(mediaUnsafeUrl.status, 400);
+
+  const mediaBatch = await Promise.all(
+    Array.from({ length: 4 }, (_, idx) =>
+      api(
+        'POST',
+        `/units/${vacantUnit.id}/media`,
+        {
+          title: `Concurrent Gallery ${idx + 1}`,
+          media_type: 'image',
+          url: `/src/assets/images/gallery_${idx + 1}.jpg`,
+          is_primary: true,
+        },
+        adminToken
+      )
+    )
+  );
+  for (const mRes of mediaBatch) {
+    assert.equal(mRes.status, 201);
+  }
+  const unitMediaRows = await dbMod.asyncDb.all<{
+    id: number;
+    is_primary: number;
+    sort_order: number;
+  }>(
+    `SELECT id, is_primary, sort_order FROM "ListingMedia" WHERE unit_id = ? ORDER BY sort_order ASC, id ASC`,
+    vacantUnit.id
+  );
+  assert.ok(unitMediaRows.length >= 4);
+  assert.equal(
+    unitMediaRows.filter((r) => Number(r.is_primary) === 1).length,
+    1,
+    'Exactly one primary media item should remain after concurrent is_primary=true uploads'
+  );
+  const sortOrders = unitMediaRows.map((r) => Number(r.sort_order));
+  assert.equal(
+    new Set(sortOrders).size,
+    sortOrders.length,
+    'Concurrent media inserts must produce strictly unique sort_order values'
+  );
+
+  // Fix 1 test: PATCH /api/tickets/:id serializes concurrent updates without duplicate status history
+  const createTicketRes = await api(
+    'POST',
+    '/tickets',
+    {
+      unit_id: vacantUnit.id,
+      title: 'Concurrency Ticket Test',
+      description: 'Testing atomic status history updates',
+      category: 'Plumbing',
+      priority: 'Medium',
+    },
+    newTenantToken
+  );
+  assert.equal(createTicketRes.status, 201);
+  const testTicketId = createTicketRes.json.id as number;
+
+  const tenantPatchForbidden = await api(
+    'PATCH',
+    `/tickets/${testTicketId}`,
+    { status: 'Completed' },
+    newTenantToken
+  );
+  assert.equal(tenantPatchForbidden.status, 403);
+
+  const missingTicketPatch = await api(
+    'PATCH',
+    '/tickets/999999',
+    { status: 'In Review' },
+    adminToken
+  );
+  assert.equal(missingTicketPatch.status, 404);
+
+  const [tPatchA, tPatchB] = await Promise.all([
+    api(
+      'PATCH',
+      `/tickets/${testTicketId}`,
+      { status: 'In Review', priority: 'High', note: 'Concurrent triage A' },
+      adminToken
+    ),
+    api(
+      'PATCH',
+      `/tickets/${testTicketId}`,
+      { status: 'In Review', priority: 'Urgent', note: 'Concurrent triage B' },
+      adminToken
+    ),
+  ]);
+  assert.equal(tPatchA.status, 200);
+  assert.equal(tPatchB.status, 200);
+
+  const ticketHistoryRows = await dbMod.asyncDb.all<{
+    from_status: string | null;
+    to_status: string;
+  }>(
+    `SELECT from_status, to_status FROM "TicketStatusHistory" WHERE ticket_id = ? ORDER BY id ASC`,
+    testTicketId
+  );
+  assert.equal(
+    ticketHistoryRows.filter((h) => h.from_status === 'Open' && h.to_status === 'In Review').length,
+    1,
+    'Concurrent PATCH /tickets/:id to same status must record only one transition in TicketStatusHistory'
+  );
+
+  // Fix 2 test: PATCH /api/work-orders/:id locks MaintenanceTicket -> WorkOrder cleanly
+  const contractorRows = await dbMod.asyncDb.all<{ id: number; email: string }>(
+    `SELECT u.id, u.email
+     FROM "User" u
+     JOIN "Role" r ON u.role_id = r.id
+     WHERE r.name = 'Contractor'
+     ORDER BY u.id ASC
+     LIMIT 2`
+  );
+  assert.equal(contractorRows.length, 2);
+  const cPass = hashPassword('ContractorPass123!');
+  await dbMod.asyncDb.run(
+    `UPDATE "User" SET status = 'Active', password_hash = ? WHERE id IN (?, ?)`,
+    cPass,
+    contractorRows[0].id,
+    contractorRows[1].id
+  );
+  const loginC1 = await api('POST', '/auth/login', {
+    email: contractorRows[0].email,
+    password: 'ContractorPass123!',
+  });
+  const loginC2 = await api('POST', '/auth/login', {
+    email: contractorRows[1].email,
+    password: 'ContractorPass123!',
+  });
+  assert.equal(loginC1.status, 200);
+  assert.equal(loginC2.status, 200);
+  const c1Token = loginC1.json.token as string;
+  const c2Token = loginC2.json.token as string;
+
+  const createWoRes = await api(
+    'POST',
+    '/work-orders',
+    {
+      ticket_id: testTicketId,
+      contractor_id: contractorRows[0].id,
+      scope_of_work: 'Inspect valve under kitchen sink',
+      scheduled_date: '2027-02-10',
+      estimated_cost: 250,
+    },
+    adminToken
+  );
+  assert.equal(createWoRes.status, 201);
+  const testWoId = createWoRes.json.id as number;
+
+  const wrongContractorPatch = await api(
+    'PATCH',
+    `/work-orders/${testWoId}`,
+    { status: 'In Progress' },
+    c2Token
+  );
+  assert.equal(wrongContractorPatch.status, 403);
+
+  const missingWoPatch = await api(
+    'PATCH',
+    '/work-orders/999999',
+    { status: 'Completed' },
+    adminToken
+  );
+  assert.equal(missingWoPatch.status, 404);
+
+  // Concurrent double-completion on WorkOrder + parallel ticket priority update
+  const [woDone1, woDone2, ticketPriorityUpdate] = await Promise.all([
+    api(
+      'PATCH',
+      `/work-orders/${testWoId}`,
+      { status: 'Completed', actual_cost: 240, completion_notes: 'Completed repair' },
+      c1Token
+    ),
+    api(
+      'PATCH',
+      `/work-orders/${testWoId}`,
+      { status: 'Completed', actual_cost: 240, completion_notes: 'Completed repair' },
+      c1Token
+    ),
+    api(
+      'PATCH',
+      `/tickets/${testTicketId}`,
+      { priority: 'Low' },
+      adminToken
+    ),
+  ]);
+  assert.equal(woDone1.status, 200);
+  assert.equal(woDone2.status, 200);
+  assert.equal(ticketPriorityUpdate.status, 200);
+
+  const woAfter = await dbMod.asyncDb.get<{
+    status: string;
+    actual_cost: number;
+    completed_at: string | null;
+  }>('SELECT status, actual_cost, completed_at FROM "WorkOrder" WHERE id = ?', testWoId);
+  assert.equal(woAfter?.status, 'Completed');
+  assert.equal(Number(woAfter?.actual_cost), 240);
+  assert.ok(woAfter?.completed_at);
+
+  const ticketAfterWo = await dbMod.asyncDb.get<{ status: string; priority: string }>(
+    'SELECT status, priority FROM "MaintenanceTicket" WHERE id = ?',
+    testTicketId
+  );
+  assert.equal(ticketAfterWo?.status, 'Completed');
+  assert.equal(ticketAfterWo?.priority, 'Low');
+
+  const woCompletedHistory = await dbMod.asyncDb.all<{ id: number }>(
+    `SELECT id FROM "TicketStatusHistory" WHERE ticket_id = ? AND to_status = 'Completed'`,
+    testTicketId
+  );
+  assert.equal(
+    woCompletedHistory.length,
+    1,
+    'Concurrent PATCH /work-orders/:id to Completed must record only one Completed transition'
+  );
+
   // Run automation scheduler tick once cleanly
   const tickSummary = await autoMod.automationEngine.runAutomationCycle('manual');
   assert.ok(tickSummary && typeof tickSummary === 'object');
 });
+

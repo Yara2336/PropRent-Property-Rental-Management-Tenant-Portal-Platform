@@ -35,7 +35,7 @@ import type {
 import { SafeImage, StatusText } from './StatusText.tsx';
 
 interface PublicPortalViewProps {
-  onOpenLogin: () => void;
+  onOpenLogin: (mode?: 'signin' | 'activate') => void;
 }
 
 type PublicPage = 'home' | 'listings' | 'details';
@@ -343,7 +343,7 @@ export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
             
             <button
               type="button"
-              onClick={onOpenLogin}
+              onClick={() => onOpenLogin('signin')}
               className="hidden sm:inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-[#0B162C] hover:bg-slate-50 rounded-full transition-colors"
             >
               {t('publicSignIn')}
@@ -351,7 +351,7 @@ export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
             
             <button
               type="button"
-              onClick={onOpenLogin}
+              onClick={() => onOpenLogin('activate')}
               className="hidden sm:inline-flex items-center justify-center px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-full transition-colors shadow-sm"
             >
               {lang === 'ar' ? 'حساب جديد' : 'Sign Up'}
@@ -387,7 +387,7 @@ export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
             <div className="h-px bg-slate-100 my-2"></div>
             <button
               type="button"
-              onClick={onOpenLogin}
+              onClick={() => onOpenLogin('signin')}
               className="block w-full text-start px-3 py-2 text-sm font-medium text-blue-600 hover:bg-slate-50 rounded-lg"
             >
               {t('publicSignIn')}
@@ -636,7 +636,7 @@ export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
                 </p>
                 <button
                   type="button"
-                  onClick={onOpenLogin}
+                  onClick={() => onOpenLogin('signin')}
                   className="inline-flex items-center justify-center gap-2 px-8 py-4 bg-blue-600 hover:bg-blue-500 text-white text-base font-semibold rounded-full transition-colors shadow-lg"
                 >
                   <LogIn className="w-5 h-5" />
@@ -908,7 +908,7 @@ export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
           <div className="flex items-center gap-6 text-sm text-slate-500 font-medium">
             <button onClick={() => navigateTo('home')} className="hover:text-blue-600 transition-colors">{t('publicHome')}</button>
             <button onClick={() => navigateTo('listings')} className="hover:text-blue-600 transition-colors">{t('publicProperties')}</button>
-            <button onClick={onOpenLogin} className="hover:text-blue-600 transition-colors">{t('publicSignIn')}</button>
+            <button onClick={() => onOpenLogin('signin')} className="hover:text-blue-600 transition-colors">{t('publicSignIn')}</button>
           </div>
           <p className="text-xs text-slate-400">
             &copy; {new Date().getFullYear()} {t('brand')}. All rights reserved.
@@ -1018,7 +1018,16 @@ function PropertyCard({ property: p, onOpen, matchingUnits, matchingMinRent, onE
 function PublicEnquiryForm({ properties, initialPropertyId, initialUnitId, lockedProperty, lockedUnits, onClose }: any) {
   const { t, trValue, lang } = useI18n();
   const [propertyId, setPropertyId] = useState<number>(initialPropertyId);
-  const [unitId, setUnitId] = useState<number | ''>(initialUnitId ?? '');
+  const [unitId, setUnitId] = useState<number | ''>(() => {
+    const initialUnits =
+      lockedProperty && lockedUnits && initialPropertyId === lockedProperty.id
+        ? lockedUnits
+        : properties.find((p: any) => p.id === initialPropertyId)?.units || [];
+    if (initialUnitId && initialUnits.some((u: any) => u.id === initialUnitId)) {
+      return initialUnitId;
+    }
+    return initialUnits[0]?.id ?? '';
+  });
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
@@ -1033,6 +1042,29 @@ function PublicEnquiryForm({ properties, initialPropertyId, initialUnitId, locke
     return properties.find((p: any) => p.id === propertyId)?.units || [];
   }, [lockedProperty, lockedUnits, properties, propertyId]);
 
+  useEffect(() => {
+    setPropertyId(initialPropertyId);
+    const targetUnits =
+      lockedProperty && lockedUnits && initialPropertyId === lockedProperty.id
+        ? lockedUnits
+        : properties.find((p: any) => p.id === initialPropertyId)?.units || [];
+    if (initialUnitId && targetUnits.some((u: any) => u.id === initialUnitId)) {
+      setUnitId(initialUnitId);
+    } else {
+      setUnitId(targetUnits[0]?.id ?? '');
+    }
+  }, [initialPropertyId, initialUnitId]);
+
+  useEffect(() => {
+    if (availableUnits.length === 0) {
+      if (unitId !== '') setUnitId('');
+      return;
+    }
+    if (unitId === '' || !availableUnits.some((u: any) => u.id === unitId)) {
+      setUnitId(availableUnits[0].id);
+    }
+  }, [availableUnits, unitId]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -1040,13 +1072,22 @@ function PublicEnquiryForm({ properties, initialPropertyId, initialUnitId, locke
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return setError(lang === 'ar' ? 'بريد غير صحيح' : 'Invalid email');
     if (phone.trim().length < 6) return setError(lang === 'ar' ? 'هاتف غير صحيح' : 'Invalid phone');
 
+    const selectedUnit = availableUnits.find((u: any) => u.id === Number(unitId));
+    if (!selectedUnit) {
+      return setError(
+        lang === 'ar'
+          ? 'لا توجد وحدات متاحة لهذا العقار حالياً.'
+          : 'No available units are currently listed for this property.'
+      );
+    }
+
     setSubmitting(true);
     try {
       const res = await apiRequest<any>('/public/enquiries', {
         method: 'POST',
         body: JSON.stringify({
           property_id: propertyId,
-          unit_id: unitId ? Number(unitId) : null,
+          unit_id: selectedUnit.id,
           applicant_name: fullName.trim(),
           applicant_email: email.trim(),
           applicant_phone: phone.trim(),
@@ -1109,15 +1150,35 @@ function PublicEnquiryForm({ properties, initialPropertyId, initialUnitId, locke
         {!lockedProperty && (
           <div className="sm:col-span-2">
             <label className="block text-xs font-bold text-slate-700 mb-1.5 uppercase tracking-wide">{t('publicSelectProperty')}</label>
-            <select value={propertyId} onChange={(e) => setPropertyId(Number(e.target.value))} className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500 focus:bg-white transition-colors">
+            <select
+              value={propertyId}
+              onChange={(e) => {
+                const nextPropId = Number(e.target.value);
+                setPropertyId(nextPropId);
+                const nextUnits = properties.find((p: any) => p.id === nextPropId)?.units || [];
+                setUnitId(nextUnits[0]?.id ?? '');
+              }}
+              className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500 focus:bg-white transition-colors"
+            >
               {properties.map((p: any) => <option key={p.id} value={p.id}>{trValue(p.name)}</option>)}
             </select>
           </div>
         )}
         <div className="sm:col-span-2">
           <label className="block text-xs font-bold text-slate-700 mb-1.5 uppercase tracking-wide">{t('publicSelectUnit')}</label>
-          <select value={unitId} onChange={(e) => setUnitId(Number(e.target.value))} className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500 focus:bg-white transition-colors">
-            {availableUnits.map((u: any) => <option key={u.id} value={u.id}>{t('publicUnitLabel')} {u.unit_number} - {formatCurrency(u.monthly_rent)}</option>)}
+          <select
+            value={unitId}
+            disabled={availableUnits.length === 0}
+            onChange={(e) => setUnitId(e.target.value ? Number(e.target.value) : '')}
+            className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500 focus:bg-white transition-colors disabled:opacity-60"
+          >
+            {availableUnits.length === 0 ? (
+              <option value="">
+                {lang === 'ar' ? 'لا توجد وحدات متاحة' : 'No available units'}
+              </option>
+            ) : (
+              availableUnits.map((u: any) => <option key={u.id} value={u.id}>{t('publicUnitLabel')} {u.unit_number} - {formatCurrency(u.monthly_rent)}</option>)
+            )}
           </select>
         </div>
       </div>
@@ -1128,7 +1189,7 @@ function PublicEnquiryForm({ properties, initialPropertyId, initialUnitId, locke
       </div>
 
       <div className="pt-2">
-        <button type="submit" disabled={submitting} className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl transition-colors shadow-lg shadow-blue-600/30 disabled:opacity-50">
+        <button type="submit" disabled={submitting || availableUnits.length === 0} className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl transition-colors shadow-lg shadow-blue-600/30 disabled:opacity-50">
           {submitting ? t('publicSubmitting') : t('publicSubmitEnquiry')}
         </button>
       </div>

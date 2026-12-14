@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
 import { asyncDb } from './db.ts';
 import type { DbExecutor } from './db-adapter.ts';
@@ -38,6 +41,8 @@ const PLACEHOLDER_SESSION_SECRETS = new Set([
 
 let ephemeralFallbackSecret: string | null = null;
 let warnedEphemeralSecret = false;
+let warnedGeneratedSecret = false;
+let resolvedSecretCache: string | null = null;
 
 export function isPersistentSessionSecretValid(rawSecret: string | undefined): boolean {
   const trimmed = (rawSecret || '').trim();
@@ -50,15 +55,95 @@ export function isPersistentSessionSecretValid(rawSecret: string | undefined): b
   return true;
 }
 
+const DEFAULT_SESSION_SECRET_FILE = 'proprent-session-secret';
+
+function readSessionSecretFile(filePath: string): string | null {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    return isPersistentSessionSecretValid(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionSecretFile(filePath: string, secret: string): boolean {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Generates a strong secret once and persists it (mode 0600) so sessions keep
+ * working across restarts when SESSION_SECRET is not configured. Used where
+ * writing is allowed (the OS temp directory is always writable on Prisma
+ * Compute, whose own Service folder is read-only).
+ */
+function getOrCreateFilePersistedSessionSecret(): {
+  secret: string;
+  filePath: string;
+  created: boolean;
+} | null {
+  const filePath = path.resolve(
+    process.env.SESSION_SECRET_FILE || path.join(os.tmpdir(), DEFAULT_SESSION_SECRET_FILE)
+  );
+  const existing = readSessionSecretFile(filePath);
+  if (existing) {
+    return { secret: existing, filePath, created: false };
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  if (!writeSessionSecretFile(filePath, generated)) {
+    return null;
+  }
+  return { secret: generated, filePath, created: true };
+}
+
 export function resolveSessionSecret(env: NodeJS.ProcessEnv = process.env): string {
+  // The resolved secret is stable for the process's environment; cache it so
+  // token signing/verification does not touch the secret file per request.
+  const cacheable = env === process.env;
+  if (cacheable && resolvedSecretCache) {
+    return resolvedSecretCache;
+  }
+
   const configured = (env.SESSION_SECRET || '').trim();
   if (isPersistentSessionSecretValid(configured)) {
+    if (cacheable) {
+      resolvedSecretCache = configured;
+    }
     return configured;
   }
 
   if (env.NODE_ENV === 'production') {
-    throw new Error(
-      '[PropRent Auth ERROR] Persistent SESSION_SECRET (at least 32 characters, non-placeholder) must be configured in production.'
+    // A secret that was explicitly configured but is invalid stays a hard
+    // error: it almost certainly means a deployment misconfiguration.
+    if (configured) {
+      throw new Error(
+        '[PropRent Auth ERROR] Persistent SESSION_SECRET (at least 32 characters, non-placeholder) must be configured in production.'
+      );
+    }
+    // Unconfigured: generate a strong secret once and persist it so sessions
+    // survive restarts instead of refusing to boot.
+    const persisted = getOrCreateFilePersistedSessionSecret();
+    if (persisted) {
+      if (!warnedGeneratedSecret) {
+        warnedGeneratedSecret = true;
+        console.warn(
+          persisted.created
+            ? `[PropRent Auth WARNING] SESSION_SECRET is not configured. Generated a persistent secret at ${persisted.filePath}; set SESSION_SECRET in the environment to control it explicitly.`
+            : `[PropRent Auth WARNING] SESSION_SECRET is not configured. Using the persistent secret file at ${persisted.filePath}; set SESSION_SECRET in the environment to control it explicitly.`
+        );
+      }
+      if (cacheable) {
+        resolvedSecretCache = persisted.secret;
+      }
+      return persisted.secret;
+    }
+    console.error(
+      '[PropRent Auth ERROR] SESSION_SECRET is not configured and no writable location was found to persist a generated one; falling back to an ephemeral in-memory secret. Active sessions will reset on server restart.'
     );
   }
 
@@ -70,6 +155,9 @@ export function resolveSessionSecret(env: NodeJS.ProcessEnv = process.env): stri
   }
   if (!ephemeralFallbackSecret) {
     ephemeralFallbackSecret = crypto.randomBytes(32).toString('hex');
+  }
+  if (cacheable) {
+    resolvedSecretCache = ephemeralFallbackSecret;
   }
   return ephemeralFallbackSecret;
 }

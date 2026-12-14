@@ -1,8 +1,8 @@
-import type Database from 'better-sqlite3';
 import fs from 'fs';
-import { createRequire } from 'node:module';
+import os from 'os';
 import path from 'path';
 import pg from 'pg';
+import Database from './sqlite-compat.ts';
 import {
   configurePgTypeParsers,
   createPostgresAsyncDb,
@@ -709,7 +709,7 @@ export function buildPgPoolConfig(env: NodeJS.ProcessEnv = process.env): pg.Pool
 
 export const activeDbClient: DbDialect = resolveDbClient();
 
-let sqliteDbInstance: Database.Database | null = null;
+let sqliteDbInstance: Database | null = null;
 let pgPoolInstance: pg.Pool | null = null;
 
 function createConfiguredAsyncDb(): AsyncDatabase {
@@ -723,10 +723,25 @@ function createConfiguredAsyncDb(): AsyncDatabase {
     return createPostgresAsyncDb(pool);
   }
 
-  const require = createRequire(import.meta.url);
-  const SqliteDatabase = require('better-sqlite3') as typeof Database;
-  const dbPath = path.resolve(process.cwd(), 'proprent.db');
-  const sqlite = new SqliteDatabase(dbPath);
+  const configuredPath = (process.env.SQLITE_PATH || '').trim();
+  let dbPath = configuredPath
+    ? path.resolve(configuredPath)
+    : path.resolve(process.cwd(), 'proprent.db');
+  let sqlite: Database;
+  try {
+    sqlite = new Database(dbPath);
+  } catch (err) {
+    if (configuredPath) {
+      throw err;
+    }
+    // The Service's own folder is read-only on Prisma Compute, so the default
+    // location may be unwritable; fall back to the OS temp directory.
+    console.warn(
+      `[PropRent DB] Could not open SQLite database at ${dbPath} (${err instanceof Error ? err.message : String(err)}); falling back to ${os.tmpdir()}.`
+    );
+    dbPath = path.join(os.tmpdir(), 'proprent.db');
+    sqlite = new Database(dbPath);
+  }
   sqlite.pragma('foreign_keys = ON');
   sqlite.pragma('journal_mode = WAL');
   sqlite.pragma('busy_timeout = 5000');
@@ -734,14 +749,14 @@ function createConfiguredAsyncDb(): AsyncDatabase {
   return createSqliteAsyncDb(sqlite);
 }
 
-export const db: Database.Database | null = (() => {
+export const db: Database | null = (() => {
   // Initialize active database engine once at module load
   return null;
 })();
 
 export const asyncDb: AsyncDatabase = createConfiguredAsyncDb();
 
-export function getSqliteInstance(): Database.Database | null {
+export function getSqliteInstance(): Database | null {
   return sqliteDbInstance;
 }
 

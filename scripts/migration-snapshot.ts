@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
+import Database from '../server/sqlite-compat.ts';
 import {
   assertSafeWalPairForReadonly,
   assertValidRowForPg,

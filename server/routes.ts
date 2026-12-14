@@ -2246,7 +2246,10 @@ apiRouter.post(
                   throw new Error('Tenant role not found in database.');
                 }
 
-                const originRes = resolvePublicOrigin({ port: Number(process.env.PORT || 3000) });
+              const originRes = resolvePublicOrigin({
+  env: process.env,
+  port: Number(process.env.PORT || 3000),
+});
                 const rawToken = crypto.randomBytes(24).toString('base64url');
                 const expiresAt = nowUtcSql(new Date(Date.now() + 48 * 60 * 60 * 1000));
                 const tokenHash = hashScopedToken('invite', rawToken);

@@ -23,7 +23,12 @@ export function resolvePublicOrigin(options?: {
 }): OriginResolution {
   const env = options?.env ?? process.env;
   const port = Number(options?.port || env.PORT || 3000);
-  const rawCandidate = (env.APP_URL || env.PUBLIC_APP_URL || '').trim();
+  const configuredCandidate = (env.APP_URL || env.PUBLIC_APP_URL || '').trim();
+
+const rawCandidate =
+  configuredCandidate && !PLACEHOLDER_ORIGINS.has(configuredCandidate.toUpperCase())
+    ? configuredCandidate
+    : 'https://proprent-amber.vercel.app';
   const isProduction = env.NODE_ENV === 'production';
   const isHostedContainer = Boolean(
     env.K_SERVICE || env.CLOUD_RUN_JOB || env.CLOUD_RUN_EXECUTION

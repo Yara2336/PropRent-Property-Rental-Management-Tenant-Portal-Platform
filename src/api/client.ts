@@ -32,7 +32,9 @@ export async function apiRequest<T = any>(
     headers['Authorization'] = `Bearer ${authToken}`;
   }
 
-  const res = await fetch(`/api${path}`, {
+  const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+const res = await fetch(`${API_BASE_URL}/api${path}`, {
     ...options,
     headers,
   });

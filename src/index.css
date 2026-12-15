@@ -1,0 +1,249 @@
+@import "tailwindcss";
+
+/* ============================================================
+   THEME — Tailwind v4 tokens
+   كل الـ utilities بتتولد تلقائياً من هنا
+   (bg-brand-900, text-brand-900, font-display, shadow-card ...)
+   ============================================================ */
+
+@theme {
+  /* ---------- Fonts ---------- */
+  --font-sans: 'DM Sans', 'IBM Plex Sans Arabic', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: 'Plus Jakarta Sans', 'IBM Plex Sans Arabic', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-serif: 'Instrument Serif', 'IBM Plex Sans Arabic', Georgia, serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  /* ---------- Brand palette ---------- */
+  --color-brand-50:  #f1f5f9;
+  --color-brand-100: #e2e8f0;
+  --color-brand-200: #cbd5e1;
+  --color-brand-300: #94a3b8;
+  --color-brand-400: #64748b;
+  --color-brand-500: #475569;
+  --color-brand-600: #334155;
+  --color-brand-700: #1E293B;
+  --color-brand-800: #122240;
+  --color-brand-900: #0B162C;
+
+  /* ---------- Accent (blue) ---------- */
+  --color-accent-50:  #eff6ff;
+  --color-accent-100: #dbeafe;
+  --color-accent-500: #3b82f6;
+  --color-accent-600: #2563eb;
+  --color-accent-700: #1d4ed8;
+
+  /* ---------- Semantic ---------- */
+  --color-success-50:  #ecfdf5;
+  --color-success-500: #10b981;
+  --color-success-600: #059669;
+  --color-danger-50:   #fef2f2;
+  --color-danger-500:  #ef4444;
+  --color-danger-600:  #dc2626;
+
+  /* ---------- Surfaces ---------- */
+  --color-surface:         #ffffff;
+  --color-surface-muted:   #f8fafc;
+  --color-surface-subtle:  #f1f5f9;
+
+  /* ---------- Shadows (layered) ---------- */
+  --shadow-card: 0 1px 2px rgba(15,23,42,.04), 0 4px 12px -2px rgba(15,23,42,.06);
+  --shadow-card-hover: 0 2px 4px rgba(15,23,42,.05), 0 16px 40px -8px rgba(15,23,42,.14);
+  --shadow-float: 0 8px 24px -6px rgba(15,23,42,.12), 0 24px 56px -12px rgba(15,23,42,.16);
+  --shadow-modal: 0 4px 8px rgba(15,23,42,.08), 0 32px 64px -16px rgba(15,23,42,.24);
+  --shadow-brand: 0 0 0 1px rgba(37,99,235,.1), 0 8px 32px -8px rgba(37,99,235,.35);
+
+  /* ---------- Radii ---------- */
+  --radius-card: 1rem;      /* 16px */
+  --radius-card-lg: 1.25rem; /* 20px */
+  --radius-card-xl: 1.5rem;  /* 24px */
+
+  /* ---------- Tracking ---------- */
+  --tracking-tighter: -0.04em;
+  --tracking-tight: -0.02em;
+  --tracking-wide-plus: 0.06em;
+  --tracking-widest-plus: 0.14em;
+
+  /* ---------- Animations ---------- */
+  --animate-fade-in: fade-in 0.2s ease-out both;
+  --animate-slide-up: slide-up 0.3s ease-out both;
+  --animate-scale-in: scale-in 0.2s ease-out both;
+}
+
+/* ============================================================
+   KEYFRAMES
+   ============================================================ */
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes scale-in {
+  from { opacity: 0; transform: scale(0.96); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+/* ============================================================
+   BASE — global element styles
+   ============================================================ */
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11', 'ss01';
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-surface-muted);
+    color: var(--color-brand-900);
+    line-height: 1.6;
+  }
+
+  /* Arabic / RTL — line-height أكبر */
+  html[dir='rtl'] body {
+    font-family: 'IBM Plex Sans Arabic', var(--font-sans);
+    line-height: 1.75;
+  }
+
+  /* Headings — display font + balanced */
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-display);
+    letter-spacing: var(--tracking-tight);
+    text-wrap: balance;
+    font-weight: 700;
+  }
+
+  h1 { line-height: 1.1; }
+  h2 { line-height: 1.2; }
+  h3 { line-height: 1.3; }
+
+  /* Paragraphs */
+  p {
+    text-wrap: pretty;
+  }
+
+  /* Monospace + tabular numbers */
+  .font-mono,
+  .tabular-nums,
+  [class*='tabular-nums'] {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum';
+  }
+
+  /* Focus visible — accessible */
+  :focus-visible {
+    outline: 2px solid var(--color-accent-600);
+    outline-offset: 2px;
+  }
+
+  /* Selection */
+  ::selection {
+    background-color: rgba(37, 99, 235, 0.15);
+    color: var(--color-brand-900);
+  }
+
+  /* Inputs inherit font */
+  input,
+  select,
+  textarea,
+  button {
+    font-family: inherit;
+  }
+
+  /* Date inputs — tabular */
+  input[type='date'] {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Selects — remove default arrow (inconsistent across browsers) */
+  select {
+    background-image: none;
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+  }
+
+  /* Number inputs — hide spinners */
+  input[type='number']::-webkit-outer-spin-button,
+  input[type='number']::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type='number'] {
+    -moz-appearance: textfield;
+  }
+}
+
+/* ============================================================
+   UTILITIES — custom helpers
+   ============================================================ */
+
+@layer utilities {
+  /* Smooth scrollbar */
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: #cbd5e1 transparent;
+  }
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 3px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  /* Grid pattern (للهيرو) */
+  .bg-grid-slate {
+    background-image:
+      linear-gradient(rgba(15, 23, 42, 0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(15, 23, 42, 0.04) 1px, transparent 1px);
+    background-size: 44px 44px;
+  }
+
+  .bg-grid-white {
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+    background-size: 44px 44px;
+  }
+
+  /* Text wrap helpers */
+  .text-balance { text-wrap: balance; }
+  .text-pretty  { text-wrap: pretty; }
+
+  /* Focus ring brand */
+  .ring-brand {
+    outline: none;
+    box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+  }
+}
+
+/* ============================================================
+   MOTION — احترام prefers-reduced-motion
+   ============================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

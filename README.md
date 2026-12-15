@@ -4,7 +4,7 @@ PropRent connects landlords, property managers and tenants: browse rental listin
 
 ## Live links
 - Softr deployment (No-Code): https://proprent-614.mysoftr.app/
-- Prisma Build deployment (Low-Code): https://cv-8dbd84e13394.fra.prisma.build/
+- Prisma Build deployment (Low-Code):https://imhc7uac1pcwfvs8t8qsf8e9.fra.prisma.build/
 
 ## Repository contents
 | File | Description |

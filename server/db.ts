@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -656,6 +657,22 @@ function readCaCertificate(rawCa: string): string {
   return normalizeCaCertificatePem(content);
 }
 
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function sanitizePgErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/\b(postgres(?:ql)?|prisma\+postgres(?:ql)?):\/\/[^\s'"`]+/gi, '$1://***REDACTED***')
+    .replace(
+      /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g,
+      '[REDACTED_PEM_BLOCK]'
+    );
+}
+
 export function buildPgPoolConfig(env: NodeJS.ProcessEnv = process.env): pg.PoolConfig {
   const rawUrl = (env.DATABASE_URL || '').trim();
   if (!rawUrl) {
@@ -671,21 +688,56 @@ export function buildPgPoolConfig(env: NodeJS.ProcessEnv = process.env): pg.Pool
     throw new Error('[PropRent DB ERROR] DATABASE_URL is not a valid PostgreSQL connection URL.');
   }
 
-  // Remove sslmode from the URI so explicit Node TLS settings are never overridden
-  // unexpectedly by pg-connection-string defaults.
-  const urlSslMode = parsedUrl.searchParams.get('sslmode')?.toLowerCase() ?? '';
+  if (parsedUrl.protocol === 'prisma+postgres:' || parsedUrl.protocol === 'prisma+postgresql:') {
+    throw new Error(
+      '[PropRent DB ERROR] DATABASE_URL uses "prisma+postgres://" (Prisma Accelerate). Configure the direct or pooled PostgreSQL TCP URL ("postgres://" or "postgresql://") instead.'
+    );
+  }
+
+  if (parsedUrl.protocol !== 'postgres:' && parsedUrl.protocol !== 'postgresql:') {
+    throw new Error(
+      `[PropRent DB ERROR] Unsupported DATABASE_URL protocol "${parsedUrl.protocol}". Expected "postgres://" or "postgresql://".`
+    );
+  }
+
+  // Extract and remove URL SSL parameters so pg-connection-string does not
+  // overwrite explicit Node TLS options (ca, rejectUnauthorized) after merge.
+  const urlSslMode = parsedUrl.searchParams.get('sslmode')?.trim().toLowerCase() ?? '';
+  const urlSslParam = parsedUrl.searchParams.get('ssl')?.trim().toLowerCase() ?? '';
+  const urlSslRootCert = parsedUrl.searchParams.get('sslrootcert')?.trim() ?? '';
   parsedUrl.searchParams.delete('sslmode');
+  parsedUrl.searchParams.delete('ssl');
+  parsedUrl.searchParams.delete('sslrootcert');
 
-  const rawMax = Number(env.PG_POOL_MAX || 5);
-  const max = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : 5;
+  const max = parsePositiveIntEnv(env.PG_POOL_MAX, 10);
+  const idleTimeoutMillis = parsePositiveIntEnv(env.PG_IDLE_TIMEOUT_MS, 10_000);
+  const connectionTimeoutMillis = parsePositiveIntEnv(env.PG_CONNECTION_TIMEOUT_MS, 15_000);
+  const queryTimeoutMs = parsePositiveIntEnv(env.PG_QUERY_TIMEOUT_MS, 25_000);
+  const keepAliveInitialDelayMillis = parsePositiveIntEnv(
+    env.PG_KEEPALIVE_INITIAL_DELAY_MS,
+    10_000
+  );
+  const maxLifetimeSeconds = parsePositiveIntEnv(env.PG_MAX_LIFETIME_SECONDS, 300);
 
-  const rawCa = (env.PG_CA_CERT || env.PGSSLROOTCERT || '').trim();
+  const rawCa = (env.PG_CA_CERT || env.PGSSLROOTCERT || urlSslRootCert).trim();
   const rejectUnauthorizedEnv = (env.PG_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase();
-  const rejectUnauthorized =
+  let rejectUnauthorized =
     rejectUnauthorizedEnv === 'false' || rejectUnauthorizedEnv === '0' ? false : true;
+  if (
+    (urlSslMode === 'no-verify' || urlSslParam === 'no-verify') &&
+    rejectUnauthorizedEnv !== 'true' &&
+    rejectUnauthorizedEnv !== '1'
+  ) {
+    rejectUnauthorized = false;
+  }
 
   let ssl: pg.PoolConfig['ssl'];
-  if (urlSslMode === 'disable' || (env.PG_SSL || '').trim().toLowerCase() === 'false') {
+  if (
+    urlSslMode === 'disable' ||
+    urlSslParam === 'false' ||
+    urlSslParam === '0' ||
+    (env.PG_SSL || '').trim().toLowerCase() === 'false'
+  ) {
     ssl = false;
   } else if (rawCa) {
     ssl = {
@@ -698,13 +750,26 @@ export function buildPgPoolConfig(env: NodeJS.ProcessEnv = process.env): pg.Pool
     };
   }
 
-  return {
+  const config: pg.PoolConfig = {
     connectionString: parsedUrl.toString(),
     max,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 10_000,
+    idleTimeoutMillis,
+    connectionTimeoutMillis,
+    query_timeout: queryTimeoutMs,
+    keepAlive: true,
+    keepAliveInitialDelayMillis,
+    maxLifetimeSeconds,
+    allowExitOnIdle: false,
     ssl,
   };
+
+  // Only forward statement_timeout in startup options when explicitly configured;
+  // some managed poolers reject unrecognized startup parameters by default.
+  if (env.PG_STATEMENT_TIMEOUT_MS && env.PG_STATEMENT_TIMEOUT_MS.trim() !== '') {
+    config.statement_timeout = parsePositiveIntEnv(env.PG_STATEMENT_TIMEOUT_MS, 25_000);
+  }
+
+  return config;
 }
 
 export const activeDbClient: DbDialect = resolveDbClient();
@@ -714,10 +779,25 @@ let pgPoolInstance: pg.Pool | null = null;
 
 function createConfiguredAsyncDb(): AsyncDatabase {
   if (activeDbClient === 'postgres') {
+    if (
+      (process.env.PG_DNS_IPV4_FIRST || '').trim().toLowerCase() !== 'false' &&
+      typeof dns.setDefaultResultOrder === 'function'
+    ) {
+      try {
+        dns.setDefaultResultOrder('ipv4first');
+      } catch {
+        // Ignore on runtimes where DNS result ordering cannot be changed
+      }
+    }
     configurePgTypeParsers();
     const pool = new pg.Pool(buildPgPoolConfig());
     pool.on('error', (err) => {
-      console.error('[PropRent PG Pool Error]', err);
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      console.error(
+        `[PropRent PG Pool Error]${code ? ` (${code})` : ''}`,
+        sanitizePgErrorMessage(err)
+      );
     });
     pgPoolInstance = pool;
     return createPostgresAsyncDb(pool);

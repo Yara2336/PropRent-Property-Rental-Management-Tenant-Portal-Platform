@@ -36,6 +36,9 @@ import { SafeImage, StatusText } from './StatusText.tsx';
 
 interface PublicPortalViewProps {
   onOpenLogin: (mode?: 'signin' | 'activate') => void;
+  initialPage?: 'home' | 'listings' | 'details';
+  initialPropertyId?: number | null;
+  onNavigateRoute?: (page: 'home' | 'listings' | 'details', propertyId?: number | null) => void;
 }
 
 type PublicPage = 'home' | 'listings' | 'details';
@@ -44,10 +47,15 @@ function defaultMoveInDate(): string {
   return new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
 }
 
-export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
+export function PublicPortalView({
+  onOpenLogin,
+  initialPage = 'home',
+  initialPropertyId = null,
+  onNavigateRoute,
+}: PublicPortalViewProps) {
   const { lang, t, trValue, toggleLang } = useI18n();
 
-  const [page, setPage] = useState<PublicPage>('home');
+  const [page, setPage] = useState<PublicPage>(initialPage);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   // Data
@@ -70,7 +78,9 @@ export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
   const [availabilityFilter, setAvailabilityFilter] = useState('All');
 
   // Details
-  const [selectedPropertyId, setSelectedPropertyId] = useState<number | null>(null);
+  const [selectedPropertyId, setSelectedPropertyId] = useState<number | null>(
+    initialPropertyId ?? null
+  );
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [propertyDetail, setPropertyDetail] = useState<PublicPropertyDetailResponse | null>(null);
@@ -130,18 +140,30 @@ export function PublicPortalView({ onOpenLogin }: PublicPortalViewProps) {
     };
   }, [page, selectedPropertyId]);
 
+  useEffect(() => {
+    setPage(initialPage);
+    setSelectedPropertyId(initialPage === 'details' ? (initialPropertyId ?? null) : null);
+  }, [initialPage, initialPropertyId]);
+
   // ============================================================
   // Navigation & Actions
   // ============================================================
   const navigateTo = (nextPage: PublicPage) => {
     setPage(nextPage);
     setMobileNavOpen(false);
+    if (nextPage !== 'details') {
+      setSelectedPropertyId(null);
+      onNavigateRoute?.(nextPage, null);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const openPropertyDetails = (propertyId: number) => {
     setSelectedPropertyId(propertyId);
-    navigateTo('details');
+    setPage('details');
+    setMobileNavOpen(false);
+    onNavigateRoute?.('details', propertyId);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleHeroSearch = (e: React.FormEvent) => {

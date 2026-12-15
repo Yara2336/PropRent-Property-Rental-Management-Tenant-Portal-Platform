@@ -1,7 +1,4 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
 import { asyncDb } from './db.ts';
 import type { DbExecutor } from './db-adapter.ts';
@@ -29,7 +26,9 @@ declare global {
   }
 }
 
+export const SESSION_COOKIE_NAME = 'proprent_session';
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const TOKEN_TTL_SECONDS = Math.floor(TOKEN_TTL_MS / 1000);
 const MIN_SESSION_SECRET_LENGTH = 32;
 const PLACEHOLDER_SESSION_SECRETS = new Set([
   'MY_SESSION_SECRET',
@@ -41,8 +40,6 @@ const PLACEHOLDER_SESSION_SECRETS = new Set([
 
 let ephemeralFallbackSecret: string | null = null;
 let warnedEphemeralSecret = false;
-let warnedGeneratedSecret = false;
-let resolvedSecretCache: string | null = null;
 
 export function isPersistentSessionSecretValid(rawSecret: string | undefined): boolean {
   const trimmed = (rawSecret || '').trim();
@@ -55,109 +52,20 @@ export function isPersistentSessionSecretValid(rawSecret: string | undefined): b
   return true;
 }
 
-const DEFAULT_SESSION_SECRET_FILE = 'proprent-session-secret';
-
-function readSessionSecretFile(filePath: string): string | null {
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8').trim();
-    return isPersistentSessionSecretValid(raw) ? raw : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeSessionSecretFile(filePath: string, secret: string): boolean {
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Generates a strong secret once and persists it (mode 0600) so sessions keep
- * working across restarts when SESSION_SECRET is not configured. Used where
- * writing is allowed (the OS temp directory is always writable on Prisma
- * Compute, whose own Service folder is read-only).
- */
-function getOrCreateFilePersistedSessionSecret(): {
-  secret: string;
-  filePath: string;
-  created: boolean;
-} | null {
-  const filePath = path.resolve(
-    process.env.SESSION_SECRET_FILE || path.join(os.tmpdir(), DEFAULT_SESSION_SECRET_FILE)
-  );
-  const existing = readSessionSecretFile(filePath);
-  if (existing) {
-    return { secret: existing, filePath, created: false };
-  }
-  const generated = crypto.randomBytes(32).toString('hex');
-  if (!writeSessionSecretFile(filePath, generated)) {
-    return null;
-  }
-  return { secret: generated, filePath, created: true };
-}
-
 export function resolveSessionSecret(env: NodeJS.ProcessEnv = process.env): string {
-  // The resolved secret is stable for the process's environment; cache it so
-  // token signing/verification does not touch the secret file per request.
-  const cacheable = env === process.env;
-  if (cacheable && resolvedSecretCache) {
-    return resolvedSecretCache;
-  }
-
   const configured = (env.SESSION_SECRET || '').trim();
   if (isPersistentSessionSecretValid(configured)) {
-    if (cacheable) {
-      resolvedSecretCache = configured;
-    }
     return configured;
-  }
-
-  if (env.NODE_ENV === 'production') {
-    // A secret that was explicitly configured but is invalid stays a hard
-    // error: it almost certainly means a deployment misconfiguration.
-    if (configured) {
-      throw new Error(
-        '[PropRent Auth ERROR] Persistent SESSION_SECRET (at least 32 characters, non-placeholder) must be configured in production.'
-      );
-    }
-    // Unconfigured: generate a strong secret once and persist it so sessions
-    // survive restarts instead of refusing to boot.
-    const persisted = getOrCreateFilePersistedSessionSecret();
-    if (persisted) {
-      if (!warnedGeneratedSecret) {
-        warnedGeneratedSecret = true;
-        console.warn(
-          persisted.created
-            ? `[PropRent Auth WARNING] SESSION_SECRET is not configured. Generated a persistent secret at ${persisted.filePath}; set SESSION_SECRET in the environment to control it explicitly.`
-            : `[PropRent Auth WARNING] SESSION_SECRET is not configured. Using the persistent secret file at ${persisted.filePath}; set SESSION_SECRET in the environment to control it explicitly.`
-        );
-      }
-      if (cacheable) {
-        resolvedSecretCache = persisted.secret;
-      }
-      return persisted.secret;
-    }
-    console.error(
-      '[PropRent Auth ERROR] SESSION_SECRET is not configured and no writable location was found to persist a generated one; falling back to an ephemeral in-memory secret. Active sessions will reset on server restart.'
-    );
   }
 
   if (!warnedEphemeralSecret) {
     warnedEphemeralSecret = true;
     console.warn(
-      '[PropRent Auth WARNING] SESSION_SECRET is not configured (or under 32 chars). Falling back to an ephemeral in-memory secret; active sessions will reset on server restart.'
+      `[PropRent Auth WARNING] SESSION_SECRET is not configured (or under 32 chars) in ${env.NODE_ENV || 'development'}. Using an in-memory ephemeral secret for this process; active sessions will reset on server restart.`
     );
   }
   if (!ephemeralFallbackSecret) {
     ephemeralFallbackSecret = crypto.randomBytes(32).toString('hex');
-  }
-  if (cacheable) {
-    resolvedSecretCache = ephemeralFallbackSecret;
   }
   return ephemeralFallbackSecret;
 }
@@ -176,14 +84,24 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (typeof password !== 'string' || typeof storedHash !== 'string' || !password || !storedHash) {
+    return false;
+  }
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
-  if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const keyBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== keyBuf.length) return false;
-  return crypto.timingSafeEqual(derived, keyBuf);
+  if (!salt || !keyHex || keyHex.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(keyHex)) {
+    return false;
+  }
+  try {
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    if (keyBuf.length === 0) return false;
+    const derived = crypto.scryptSync(password, salt, keyBuf.length);
+    if (derived.length !== keyBuf.length) return false;
+    return crypto.timingSafeEqual(derived, keyBuf);
+  } catch {
+    return false;
+  }
 }
 
 export function hashResetToken(token: string): string {
@@ -247,6 +165,7 @@ export function verifySessionToken(
   token: string,
   secret: string = resolveSessionSecret()
 ): { uid: number; email: string; exp: number } | null {
+  if (typeof token !== 'string' || !token) return null;
   const dotIdx = token.indexOf('.');
   if (dotIdx <= 0) return null;
   const payload = token.slice(0, dotIdx);
@@ -272,6 +191,118 @@ export function verifySessionToken(
   }
 }
 
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!name) continue;
+    try {
+      cookies[name] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[name] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const xfProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return xfProto === 'https';
+}
+
+function serializeSessionCookie(req: Request, value: string, maxAgeSeconds: number): string {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (https) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+export function setSessionCookie(req: Request, res: Response, token: string): void {
+  res.append('Set-Cookie', serializeSessionCookie(req, token, TOKEN_TTL_SECONDS));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  res.append('Set-Cookie', serializeSessionCookie(req, '', 0));
+}
+
+export function extractRequestSessionToken(req: Request): {
+  token: string | null;
+  source: 'bearer' | 'cookie' | null;
+} {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (token) return { token, source: 'bearer' };
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie' };
+  }
+  return { token: null, source: null };
+}
+
+function isCookieCsrfSafe(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+
+  const xRequestedWith = String(req.headers['x-requested-with'] || '').trim();
+  if (xRequestedWith === 'XMLHttpRequest') {
+    return true;
+  }
+
+  const rawOrigin = String(req.headers.origin || '').trim();
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  if (rawOrigin && hostHeader) {
+    try {
+      const originHost = new URL(rawOrigin).host.toLowerCase();
+      if (originHost === hostHeader) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+export async function getOptionalAuthUser(req: Request): Promise<AuthUser | null> {
+  const { token } = extractRequestSessionToken(req);
+  if (!token) return null;
+  const claims = verifySessionToken(token);
+  if (!claims) return null;
+  const statusRow = await getUserAuthStatus(claims.uid);
+  const user = await loadAuthUserById(claims.uid);
+  if (!user || !statusRow || statusRow.status !== 'Active' || !statusRow.is_activated) {
+    return null;
+  }
+  return user;
+}
+
 export async function loadAuthUserById(
   userId: number,
   executor: DbExecutor = asyncDb
@@ -281,12 +312,15 @@ export async function loadAuthUserById(
 
 export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const { token, source } = extractRequestSessionToken(req);
+    if (!token || !source) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    const token = authHeader.slice(7).trim();
+    if (source === 'cookie' && !isCookieCsrfSafe(req)) {
+      res.status(403).json({ error: 'Cross-site request validation failed.' });
+      return;
+    }
     const claims = verifySessionToken(token);
     if (!claims) {
       res.status(401).json({ error: 'Session is invalid or expired. Please sign in again.' });

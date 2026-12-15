@@ -664,6 +664,40 @@ function createPgExecutor(
   };
 }
 
+function isPgConnectionOrTimeoutError(err: unknown, client?: PgClientLike): boolean {
+  if (client) {
+    const internals = client as PgClientLike & { _queryable?: boolean; _ending?: boolean };
+    if (internals._queryable === false || internals._ending === true) {
+      return true;
+    }
+  }
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code.toUpperCase() : '';
+  if (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === 'ECONNREFUSED' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENETUNREACH' ||
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03' ||
+    code.startsWith('08')
+  ) {
+    return true;
+  }
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return (
+    msg.includes('query read timeout') ||
+    msg.includes('connection terminated') ||
+    msg.includes('timeout expired') ||
+    msg.includes('client has encountered a connection error') ||
+    msg.includes('socket hang up')
+  );
+}
+
 /**
  * Wraps a `pg.Pool` (or compatible `PgPoolLike`) in `AsyncDatabase` with per-transaction
  * `PoolClient` checkout, `AsyncLocalStorage` propagation, nested `SAVEPOINT`s, and
@@ -728,11 +762,13 @@ export function createPostgresAsyncDb(pool: PgPoolLike): AsyncDatabase {
           await activeTx.exec(`RELEASE SAVEPOINT ${spName}`);
           return result;
         } catch (err) {
-          try {
-            await activeTx.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
-            await activeTx.exec(`RELEASE SAVEPOINT ${spName}`);
-          } catch {
-            // Ignore rollback errors if outer transaction already aborted
+          if (!isPgConnectionOrTimeoutError(err)) {
+            try {
+              await activeTx.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+              await activeTx.exec(`RELEASE SAVEPOINT ${spName}`);
+            } catch {
+              // Ignore rollback errors if outer transaction already aborted
+            }
           }
           throw err;
         }
@@ -747,10 +783,15 @@ export function createPostgresAsyncDb(pool: PgPoolLike): AsyncDatabase {
         await client.query('COMMIT');
         return result;
       } catch (err) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (rbErr) {
-          releaseErr = rbErr instanceof Error ? rbErr : true;
+        if (isPgConnectionOrTimeoutError(err, client)) {
+          // Do not issue ROLLBACK on a timed-out or broken socket; discard the client immediately.
+          releaseErr = err instanceof Error ? err : true;
+        } else {
+          try {
+            await client.query('ROLLBACK');
+          } catch (rbErr) {
+            releaseErr = rbErr instanceof Error ? rbErr : true;
+          }
         }
         throw err;
       } finally {

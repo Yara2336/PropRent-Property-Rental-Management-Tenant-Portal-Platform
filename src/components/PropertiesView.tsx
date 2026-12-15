@@ -24,9 +24,14 @@ import { SafeImage, StatusText } from './StatusText.tsx';
 interface PropertiesViewProps {
   user: AuthUser;
   initialPropertyId?: number | null;
+  onSelectPropertyId?: (propertyId: number | null) => void;
 }
 
-export function PropertiesView({ user, initialPropertyId }: PropertiesViewProps) {
+export function PropertiesView({
+  user,
+  initialPropertyId = null,
+  onSelectPropertyId,
+}: PropertiesViewProps) {
   const { lang, t, trValue } = useI18n();
   const [tab, setTab] = useState<'properties' | 'units'>('properties');
   const [properties, setProperties] = useState<PropertyItem[]>([]);
@@ -93,6 +98,11 @@ export function PropertiesView({ user, initialPropertyId }: PropertiesViewProps)
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    setSelectedPropertyId(initialPropertyId ?? null);
+    setSelectedUnitId(null);
+  }, [initialPropertyId]);
 
   useEffect(() => {
     if (selectedPropertyId) {
@@ -334,7 +344,10 @@ export function PropertiesView({ user, initialPropertyId }: PropertiesViewProps)
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="flex items-center gap-3">
             <button
-              onClick={() => setSelectedPropertyId(null)}
+              onClick={() => {
+                setSelectedPropertyId(null);
+                onSelectPropertyId?.(null);
+              }}
               className="p-2 bg-white border border-slate-200 rounded-md hover:bg-slate-50 text-slate-700"
               aria-label={lang === 'ar' ? 'العودة إلى العقارات' : 'Back to properties'}
             >
@@ -651,7 +664,10 @@ export function PropertiesView({ user, initialPropertyId }: PropertiesViewProps)
             {filteredProperties.map((p) => (
               <div
                 key={p.id}
-                onClick={() => setSelectedPropertyId(p.id)}
+                onClick={() => {
+                  setSelectedPropertyId(p.id);
+                  onSelectPropertyId?.(p.id);
+                }}
                 className="bg-white border border-slate-200 rounded-lg overflow-hidden hover:border-blue-400 transition-colors cursor-pointer flex flex-col"
               >
                 <SafeImage

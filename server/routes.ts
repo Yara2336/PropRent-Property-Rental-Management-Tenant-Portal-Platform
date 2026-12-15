@@ -1,18 +1,21 @@
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
+  clearSessionCookie,
+  getOptionalAuthUser,
   hashPassword,
   hashScopedToken,
   loadAuthUserById,
   requireAuth,
   requireRole,
+  setSessionCookie,
   signSessionToken,
   verifyPassword,
   verifyScopedToken,
 } from './auth.ts';
 import { automationEngine } from './automation.ts';
 import { resolvePublicOrigin } from './bootstrap.ts';
-import { asyncDb, createNotification, logAudit } from './db.ts';
+import { asyncDb, createNotification, logAudit, sanitizePgErrorMessage } from './db.ts';
 import { forUpdateClause, isUniqueConstraintError } from './db-adapter.ts';
 import {
   canAccessInvoice,
@@ -74,6 +77,91 @@ function isSafeUrl(url: string): boolean {
     return false;
   }
 }
+
+function parsePositiveIntId(raw: unknown): number | null {
+  const num = Number(raw);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+function parseOptionalPositiveIntId(
+  raw: unknown
+): { ok: true; value: number | null } | { ok: false } {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { ok: true, value: null };
+  }
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num <= 0) {
+    return { ok: false };
+  }
+  return { ok: true, value: num };
+}
+
+const PROPERTY_TYPES = new Set([
+  'Multifamily',
+  'Townhomes',
+  'Mixed-Use',
+  'Single Family',
+  'Commercial',
+]);
+const PROPERTY_STATUSES = new Set(['Active', 'Under Renovation', 'Inactive']);
+const UNIT_STATUSES = new Set(['Occupied', 'Vacant', 'Maintenance', 'Reserved']);
+const MEDIA_TYPES = new Set(['image', 'floorplan', 'video']);
+const DOCUMENT_CATEGORIES = new Set([
+  'Lease Agreement',
+  'ID Verification',
+  'Insurance',
+  'Inspection Report',
+  'Addendum',
+  'Receipt',
+]);
+const INVOICE_STATUSES = new Set([
+  'Draft',
+  'Pending',
+  'Partially Paid',
+  'Paid',
+  'Overdue',
+  'Void',
+]);
+const PAYMENT_METHODS = new Set([
+  'Bank Transfer',
+  'ACH',
+  'Check',
+  'Wire',
+  'Manual Adjustment',
+]);
+const LEDGER_ENTRY_TYPES = new Set(['Debit', 'Credit']);
+const LEDGER_CATEGORIES = new Set([
+  'Rent Charge',
+  'Rent Payment',
+  'Security Deposit',
+  'Maintenance Expense',
+  'Late Fee',
+  'Owner Distribution',
+]);
+const TICKET_CATEGORIES = new Set([
+  'Plumbing',
+  'Electrical',
+  'HVAC',
+  'Appliance',
+  'Structural',
+  'General',
+]);
+const TICKET_PRIORITIES = new Set(['Low', 'Medium', 'High', 'Urgent']);
+const TICKET_STATUSES = new Set([
+  'Open',
+  'In Review',
+  'Assigned',
+  'In Progress',
+  'Completed',
+  'Closed',
+]);
+const WORK_ORDER_STATUSES = new Set([
+  'Assigned',
+  'Accepted',
+  'In Progress',
+  'Completed',
+  'Cancelled',
+]);
 
 // Health check
 apiRouter.get('/health', (_req: Request, res: Response) => {
@@ -494,6 +582,7 @@ apiRouter.post(
       summary: `Activated account credentials for ${authUser.email} (${authUser.role_name}).`,
     });
 
+    setSessionCookie(req, res, token);
     res.json({ token, user: authUser });
   })
 );
@@ -550,6 +639,7 @@ apiRouter.post(
       summary: `${authUser.full_name} (${authUser.role_name}) signed in.`,
     });
 
+    setSessionCookie(req, res, token);
     res.json({ token, user: authUser });
   })
 );
@@ -674,15 +764,18 @@ apiRouter.get(
 
 apiRouter.post(
   '/auth/logout',
-  requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    await logAudit({
-      actorId: req.authUser!.id,
-      action: 'USER_LOGOUT',
-      entityType: 'User',
-      entityId: req.authUser!.id,
-      summary: `${req.authUser!.full_name} signed out.`,
-    });
+    const authUser = await getOptionalAuthUser(req);
+    if (authUser) {
+      await logAudit({
+        actorId: authUser.id,
+        action: 'USER_LOGOUT',
+        entityType: 'User',
+        entityId: authUser.id,
+        summary: `${authUser.full_name} signed out.`,
+      });
+    }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   })
 );
@@ -809,9 +902,9 @@ apiRouter.get(
     }>(
       `SELECT
          COUNT(*) as total_units,
-         SUM(CASE WHEN status = 'Occupied' THEN 1 ELSE 0 END) as occupied_units,
-         SUM(CASE WHEN status = 'Vacant' THEN 1 ELSE 0 END) as vacant_units,
-         SUM(CASE WHEN status IN ('Maintenance', 'Reserved') THEN 1 ELSE 0 END) as other_units,
+         COALESCE(SUM(CASE WHEN status = 'Occupied' THEN 1 ELSE 0 END), 0) as occupied_units,
+         COALESCE(SUM(CASE WHEN status = 'Vacant' THEN 1 ELSE 0 END), 0) as vacant_units,
+         COALESCE(SUM(CASE WHEN status IN ('Maintenance', 'Reserved') THEN 1 ELSE 0 END), 0) as other_units,
          COALESCE(SUM(CASE WHEN status = 'Occupied' THEN monthly_rent ELSE 0 END), 0) as monthly_rent_roll
        FROM "Unit"
        WHERE property_id IN (${propIn})`,
@@ -881,7 +974,7 @@ apiRouter.get(
          p.state,
          p.property_type,
          COUNT(DISTINCT u.id) as unit_count,
-         SUM(CASE WHEN u.status = 'Occupied' THEN 1 ELSE 0 END) as occupied_count,
+         COALESCE(SUM(CASE WHEN u.status = 'Occupied' THEN 1 ELSE 0 END), 0) as occupied_count,
          COALESCE((SELECT SUM(le.amount) FROM "LedgerEntry" le WHERE le.property_id = p.id AND le.entry_type = 'Credit'), 0) as total_credits,
          COALESCE((SELECT SUM(le.amount) FROM "LedgerEntry" le WHERE le.property_id = p.id AND le.entry_type = 'Debit'), 0) as total_debits,
          COALESCE((SELECT COUNT(*) FROM "MaintenanceTicket" mt2 JOIN "Unit" u2 ON mt2.unit_id = u2.id WHERE u2.property_id = p.id AND mt2.status NOT IN ('Completed', 'Closed')), 0) as open_tickets
@@ -966,8 +1059,8 @@ apiRouter.get(
               ow.full_name as owner_name, ow.email as owner_email,
               mg.full_name as manager_name, mg.email as manager_email,
               COUNT(DISTINCT u.id) as actual_unit_count,
-              SUM(CASE WHEN u.status = 'Occupied' THEN 1 ELSE 0 END) as occupied_units,
-              SUM(CASE WHEN u.status = 'Vacant' THEN 1 ELSE 0 END) as vacant_units
+              COALESCE(SUM(CASE WHEN u.status = 'Occupied' THEN 1 ELSE 0 END), 0) as occupied_units,
+              COALESCE(SUM(CASE WHEN u.status = 'Vacant' THEN 1 ELSE 0 END), 0) as vacant_units
        FROM "Property" p
        JOIN "User" ow ON p.owner_id = ow.id
        LEFT JOIN "User" mg ON p.manager_id = mg.id
@@ -1081,8 +1174,57 @@ apiRouter.post(
       return;
     }
 
-    const resolvedOwnerId = user.role_name === 'Admin' && owner_id ? Number(owner_id) : user.id;
-    const resolvedManagerId = manager_id ? Number(manager_id) : null;
+    const resolvedStatus = status !== undefined && status !== null && String(status).trim() !== ''
+      ? String(status).trim()
+      : 'Active';
+    const resolvedType = String(property_type).trim();
+
+    if (!PROPERTY_TYPES.has(resolvedType)) {
+      res.status(400).json({ error: 'Invalid property type.' });
+      return;
+    }
+    if (!PROPERTY_STATUSES.has(resolvedStatus)) {
+      res.status(400).json({ error: 'Invalid property status.' });
+      return;
+    }
+
+    const parsedOwner = parseOptionalPositiveIntId(owner_id);
+    if (!parsedOwner.ok) {
+      res.status(400).json({ error: 'Invalid owner_id.' });
+      return;
+    }
+    const parsedManager = parseOptionalPositiveIntId(manager_id);
+    if (!parsedManager.ok) {
+      res.status(400).json({ error: 'Invalid manager_id.' });
+      return;
+    }
+
+    let resolvedYearBuilt: number | null = null;
+    if (year_built !== undefined && year_built !== null && String(year_built).trim() !== '') {
+      const y = Number(year_built);
+      if (!Number.isInteger(y) || y < 1700 || y > 2100) {
+        res.status(400).json({ error: 'Year built must be a valid integer year.' });
+        return;
+      }
+      resolvedYearBuilt = y;
+    }
+
+    const resolvedOwnerId = user.role_name === 'Admin' && parsedOwner.value ? parsedOwner.value : user.id;
+    const resolvedManagerId = parsedManager.value;
+
+    const ownerUser = await asyncDb.get('SELECT id FROM "User" WHERE id = ?', resolvedOwnerId);
+    if (!ownerUser) {
+      res.status(400).json({ error: 'Selected property owner was not found.' });
+      return;
+    }
+    if (resolvedManagerId !== null) {
+      const managerUser = await asyncDb.get('SELECT id FROM "User" WHERE id = ?', resolvedManagerId);
+      if (!managerUser) {
+        res.status(400).json({ error: 'Selected property manager was not found.' });
+        return;
+      }
+    }
+
     const resolvedCover =
       cover_image_url && isSafeUrl(String(cover_image_url))
         ? String(cover_image_url).trim()
@@ -1096,12 +1238,12 @@ apiRouter.post(
       String(city).trim(),
       String(state).trim(),
       String(postal_code).trim(),
-      String(property_type),
+      resolvedType,
       resolvedOwnerId,
       resolvedManagerId,
-      status || 'Active',
+      resolvedStatus,
       description ? String(description).trim() : '',
-      year_built ? Number(year_built) : null,
+      resolvedYearBuilt,
       resolvedCover
     );
 
@@ -1123,8 +1265,12 @@ apiRouter.put(
   requireAuth,
   requireRole('Admin', 'Property Owner', 'Property Manager'),
   asyncHandler(async (req: Request, res: Response) => {
-    const propertyId = Number(req.params.id);
+    const propertyId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!propertyId) {
+      res.status(400).json({ error: 'Invalid property ID.' });
+      return;
+    }
     if (!(await canManageProperty(user, propertyId))) {
       res.status(403).json({ error: 'You do not have permission to edit this property.' });
       return;
@@ -1137,30 +1283,79 @@ apiRouter.put(
     }
 
     const b = req.body ?? {};
-    const ownerId = user.role_name === 'Admin' && b.owner_id ? Number(b.owner_id) : existing.owner_id;
+    const nextType = b.property_type !== undefined ? String(b.property_type).trim() : existing.property_type;
+    const nextStatus = b.status !== undefined ? String(b.status).trim() : existing.status;
+    if (!PROPERTY_TYPES.has(nextType)) {
+      res.status(400).json({ error: 'Invalid property type.' });
+      return;
+    }
+    if (!PROPERTY_STATUSES.has(nextStatus)) {
+      res.status(400).json({ error: 'Invalid property status.' });
+      return;
+    }
+
+    const parsedOwner = parseOptionalPositiveIntId(b.owner_id);
+    if (!parsedOwner.ok) {
+      res.status(400).json({ error: 'Invalid owner_id.' });
+      return;
+    }
+    const parsedManager = parseOptionalPositiveIntId(b.manager_id);
+    if (!parsedManager.ok) {
+      res.status(400).json({ error: 'Invalid manager_id.' });
+      return;
+    }
+
+    const ownerId = user.role_name === 'Admin' && parsedOwner.value ? parsedOwner.value : existing.owner_id;
     const managerId =
       (user.role_name === 'Admin' || user.role_name === 'Property Owner') && b.manager_id !== undefined
-        ? b.manager_id
-          ? Number(b.manager_id)
-          : null
+        ? parsedManager.value
         : existing.manager_id;
+
+    if (ownerId !== existing.owner_id) {
+      const ownerUser = await asyncDb.get('SELECT id FROM "User" WHERE id = ?', ownerId);
+      if (!ownerUser) {
+        res.status(400).json({ error: 'Selected property owner was not found.' });
+        return;
+      }
+    }
+    if (managerId !== null && managerId !== existing.manager_id) {
+      const managerUser = await asyncDb.get('SELECT id FROM "User" WHERE id = ?', managerId);
+      if (!managerUser) {
+        res.status(400).json({ error: 'Selected property manager was not found.' });
+        return;
+      }
+    }
+
+    let nextYearBuilt = existing.year_built;
+    if (b.year_built !== undefined) {
+      if (b.year_built === null || String(b.year_built).trim() === '') {
+        nextYearBuilt = null;
+      } else {
+        const y = Number(b.year_built);
+        if (!Number.isInteger(y) || y < 1700 || y > 2100) {
+          res.status(400).json({ error: 'Year built must be a valid integer year.' });
+          return;
+        }
+        nextYearBuilt = y;
+      }
+    }
 
     await asyncDb.run(
       `UPDATE "Property"
        SET name = ?, address_line1 = ?, city = ?, state = ?, postal_code = ?,
            property_type = ?, owner_id = ?, manager_id = ?, status = ?, description = ?, year_built = ?
        WHERE id = ?`,
-      b.name ?? existing.name,
-      b.address_line1 ?? existing.address_line1,
-      b.city ?? existing.city,
-      b.state ?? existing.state,
-      b.postal_code ?? existing.postal_code,
-      b.property_type ?? existing.property_type,
+      b.name !== undefined ? String(b.name).trim() : existing.name,
+      b.address_line1 !== undefined ? String(b.address_line1).trim() : existing.address_line1,
+      b.city !== undefined ? String(b.city).trim() : existing.city,
+      b.state !== undefined ? String(b.state).trim() : existing.state,
+      b.postal_code !== undefined ? String(b.postal_code).trim() : existing.postal_code,
+      nextType,
       ownerId,
       managerId,
-      b.status ?? existing.status,
-      b.description ?? existing.description,
-      b.year_built !== undefined ? (b.year_built ? Number(b.year_built) : null) : existing.year_built,
+      nextStatus,
+      b.description !== undefined ? String(b.description).trim() : existing.description,
+      nextYearBuilt,
       propertyId
     );
 
@@ -1181,7 +1376,12 @@ apiRouter.get(
   requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const propertyIdFilter = req.query.property_id ? Number(req.query.property_id) : null;
+    const parsedPropFilter = parseOptionalPositiveIntId(req.query.property_id);
+    if (!parsedPropFilter.ok) {
+      res.status(400).json({ error: 'Invalid property_id filter.' });
+      return;
+    }
+    const propertyIdFilter = parsedPropFilter.value;
 
     if (user.role_name === 'Tenant') {
       const rows = await asyncDb.all(
@@ -1309,13 +1509,44 @@ apiRouter.post(
       description,
     } = req.body ?? {};
 
-    const propId = Number(property_id);
-    if (!propId || !(await canManageProperty(user, propId))) {
+    const propId = parsePositiveIntId(property_id);
+    if (!propId) {
+      res.status(400).json({ error: 'Valid property_id is required.' });
+      return;
+    }
+    if (!(await canManageProperty(user, propId))) {
       res.status(403).json({ error: 'Cannot add unit to this property.' });
       return;
     }
-    if (!unit_number || !monthly_rent) {
-      res.status(400).json({ error: 'Unit number and monthly rent are required.' });
+
+    const floorNum = Number(floor ?? 1);
+    const bedroomsNum = Number(bedrooms ?? 1);
+    const bathroomsNum = Number(bathrooms ?? 1);
+    const sqftNum = Number(sqft ?? 700);
+    const rentNum = Number(monthly_rent);
+    const depositNum = Number(deposit_amount ?? monthly_rent);
+    const unitStatus = status !== undefined && String(status).trim() !== '' ? String(status).trim() : 'Vacant';
+
+    if (!unit_number || !Number.isFinite(rentNum) || rentNum <= 0) {
+      res.status(400).json({ error: 'Unit number and a positive monthly rent are required.' });
+      return;
+    }
+    if (
+      !Number.isInteger(floorNum) ||
+      !Number.isFinite(bedroomsNum) ||
+      bedroomsNum < 0 ||
+      !Number.isFinite(bathroomsNum) ||
+      bathroomsNum < 0 ||
+      !Number.isInteger(sqftNum) ||
+      sqftNum <= 0 ||
+      !Number.isFinite(depositNum) ||
+      depositNum < 0
+    ) {
+      res.status(400).json({ error: 'Floor, bedrooms, bathrooms, square footage, and deposit must be valid numbers.' });
+      return;
+    }
+    if (!UNIT_STATUSES.has(unitStatus)) {
+      res.status(400).json({ error: 'Invalid unit status.' });
       return;
     }
 
@@ -1326,13 +1557,13 @@ apiRouter.post(
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           propId,
           String(unit_number).trim(),
-          Number(floor ?? 1),
-          Number(bedrooms ?? 1),
-          Number(bathrooms ?? 1),
-          Number(sqft ?? 700),
-          Number(monthly_rent),
-          Number(deposit_amount ?? monthly_rent),
-          status || 'Vacant',
+          floorNum,
+          bedroomsNum,
+          bathroomsNum,
+          sqftNum,
+          rentNum,
+          depositNum,
+          unitStatus,
           description ? String(description).trim() : ''
         );
         await tx.run(
@@ -1383,6 +1614,25 @@ apiRouter.put(
       return;
     }
 
+    const floorNum = b.floor !== undefined ? Number(b.floor) : undefined;
+    const bedroomsNum = b.bedrooms !== undefined ? Number(b.bedrooms) : undefined;
+    const bathroomsNum = b.bathrooms !== undefined ? Number(b.bathrooms) : undefined;
+    const sqftNum = b.sqft !== undefined ? Number(b.sqft) : undefined;
+    const rentNum = b.monthly_rent !== undefined ? Number(b.monthly_rent) : undefined;
+    const depositNum = b.deposit_amount !== undefined ? Number(b.deposit_amount) : undefined;
+
+    if (
+      (floorNum !== undefined && !Number.isInteger(floorNum)) ||
+      (bedroomsNum !== undefined && (!Number.isFinite(bedroomsNum) || bedroomsNum < 0)) ||
+      (bathroomsNum !== undefined && (!Number.isFinite(bathroomsNum) || bathroomsNum < 0)) ||
+      (sqftNum !== undefined && (!Number.isInteger(sqftNum) || sqftNum <= 0)) ||
+      (rentNum !== undefined && (!Number.isFinite(rentNum) || rentNum <= 0)) ||
+      (depositNum !== undefined && (!Number.isFinite(depositNum) || depositNum < 0))
+    ) {
+      res.status(400).json({ error: 'Unit numeric specifications and rent values must be valid.' });
+      return;
+    }
+
     try {
       const updated = await asyncDb.transaction(
         async (tx) => {
@@ -1425,15 +1675,15 @@ apiRouter.put(
              SET unit_number = ?, floor = ?, bedrooms = ?, bathrooms = ?, sqft = ?,
                  monthly_rent = ?, deposit_amount = ?, status = ?, description = ?
              WHERE id = ?`,
-            b.unit_number ?? existing.unit_number,
-            b.floor !== undefined ? Number(b.floor) : existing.floor,
-            b.bedrooms !== undefined ? Number(b.bedrooms) : existing.bedrooms,
-            b.bathrooms !== undefined ? Number(b.bathrooms) : existing.bathrooms,
-            b.sqft !== undefined ? Number(b.sqft) : existing.sqft,
-            b.monthly_rent !== undefined ? Number(b.monthly_rent) : existing.monthly_rent,
-            b.deposit_amount !== undefined ? Number(b.deposit_amount) : existing.deposit_amount,
+            b.unit_number !== undefined ? String(b.unit_number).trim() : existing.unit_number,
+            floorNum ?? existing.floor,
+            bedroomsNum ?? existing.bedrooms,
+            bathroomsNum ?? existing.bathrooms,
+            sqftNum ?? existing.sqft,
+            rentNum ?? existing.monthly_rent,
+            depositNum ?? existing.deposit_amount,
             nextStatus,
-            b.description ?? existing.description,
+            b.description !== undefined ? String(b.description).trim() : existing.description,
             unitId
           );
 
@@ -1473,9 +1723,22 @@ apiRouter.post(
   requireAuth,
   requireRole('Admin', 'Property Owner', 'Property Manager'),
   asyncHandler(async (req: Request, res: Response) => {
-    const unitId = Number(req.params.id);
+    const unitId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!unitId) {
+      res.status(400).json({ error: 'Invalid unit ID.' });
+      return;
+    }
+
     const { title, media_type, url, is_primary } = req.body ?? {};
+    const resolvedMediaType =
+      media_type !== undefined && String(media_type).trim() !== ''
+        ? String(media_type).trim()
+        : 'image';
+    if (!MEDIA_TYPES.has(resolvedMediaType)) {
+      res.status(400).json({ error: 'Invalid media_type.' });
+      return;
+    }
 
     const mediaId = await asyncDb.transaction(
       async (tx) => {
@@ -1504,7 +1767,7 @@ apiRouter.post(
            VALUES (?, ?, ?, ?, ?, ?)`,
           unitId,
           String(title).trim(),
-          media_type || 'image',
+          resolvedMediaType,
           String(url).trim(),
           is_primary ? 1 : 0,
           nextOrder
@@ -1523,8 +1786,12 @@ apiRouter.delete(
   requireAuth,
   requireRole('Admin', 'Property Owner', 'Property Manager'),
   asyncHandler(async (req: Request, res: Response) => {
-    const mediaId = Number(req.params.id);
+    const mediaId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!mediaId) {
+      res.status(400).json({ error: 'Invalid media ID.' });
+      return;
+    }
     const media = await asyncDb.get<{ id: number; property_id: number }>(
       `SELECT lm.id, u.property_id
        FROM "ListingMedia" lm
@@ -1597,8 +1864,12 @@ apiRouter.get(
   '/tenants/:id',
   requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    const tenantId = Number(req.params.id);
+    const tenantId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!tenantId) {
+      res.status(400).json({ error: 'Invalid tenant ID.' });
+      return;
+    }
 
     if (user.role_name === 'Tenant' && user.id !== tenantId) {
       res.status(403).json({ error: 'Access denied.' });
@@ -1712,7 +1983,11 @@ apiRouter.post(
     const user = req.authUser!;
     const { unit_id, applicant_name, applicant_email, applicant_phone, desired_move_in, monthly_income, notes } =
       req.body ?? {};
-    const unitId = Number(unit_id);
+    const unitId = parsePositiveIntId(unit_id);
+    if (!unitId) {
+      res.status(400).json({ error: 'Valid unit_id is required.' });
+      return;
+    }
     const unit = await asyncDb.get<{ id: number; property_id: number }>(
       'SELECT id, property_id FROM "Unit" WHERE id = ?',
       unitId
@@ -1722,8 +1997,16 @@ apiRouter.post(
       res.status(403).json({ error: 'Access denied to this unit.' });
       return;
     }
-    if (!applicant_name || !applicant_email || !desired_move_in) {
-      res.status(400).json({ error: 'Applicant name, email, and desired move-in date are required.' });
+    const moveInStr = typeof desired_move_in === 'string' ? desired_move_in.trim() : '';
+    const incomeNum = monthly_income !== undefined && monthly_income !== null && String(monthly_income).trim() !== ''
+      ? Number(monthly_income)
+      : 0;
+    if (!applicant_name || !applicant_email || !parseYMD(moveInStr)) {
+      res.status(400).json({ error: 'Applicant name, email, and valid YYYY-MM-DD desired move-in date are required.' });
+      return;
+    }
+    if (!Number.isFinite(incomeNum) || incomeNum < 0) {
+      res.status(400).json({ error: 'Monthly income must be a valid non-negative number.' });
       return;
     }
 
@@ -1735,8 +2018,8 @@ apiRouter.post(
       String(applicant_name).trim(),
       String(applicant_email).trim(),
       applicant_phone ? String(applicant_phone).trim() : '',
-      String(desired_move_in),
-      Number(monthly_income ?? 0),
+      moveInStr,
+      incomeNum,
       notes ? String(notes).trim() : ''
     );
 
@@ -3009,23 +3292,42 @@ apiRouter.post(
     }
 
     const { title, category, file_url, file_size, lease_id, user_id } = req.body ?? {};
-    if (!title || !category || !file_url || !isSafeUrl(String(file_url))) {
+    const categoryStr = typeof category === 'string' ? category.trim() : '';
+    if (!title || !DOCUMENT_CATEGORIES.has(categoryStr) || !file_url || !isSafeUrl(String(file_url))) {
       res.status(400).json({ error: 'Valid document title, category, and safe URL are required.' });
       return;
     }
 
-    const leaseIdNum = lease_id ? Number(lease_id) : null;
+    const parsedLeaseId = parseOptionalPositiveIntId(lease_id);
+    if (!parsedLeaseId.ok) {
+      res.status(400).json({ error: 'Invalid lease_id.' });
+      return;
+    }
+    const leaseIdNum = parsedLeaseId.value;
     if (leaseIdNum && !(await canAccessLease(user, leaseIdNum))) {
       res.status(403).json({ error: 'Access denied to the referenced lease.' });
       return;
     }
 
-    const subjectUserId = user.role_name === 'Tenant' ? user.id : user_id ? Number(user_id) : null;
+    const parsedSubjectUser = parseOptionalPositiveIntId(user_id);
+    if (!parsedSubjectUser.ok) {
+      res.status(400).json({ error: 'Invalid user_id.' });
+      return;
+    }
+    const subjectUserId = user.role_name === 'Tenant' ? user.id : parsedSubjectUser.value;
+    if (subjectUserId !== null && subjectUserId !== user.id) {
+      const targetUser = await asyncDb.get('SELECT id FROM "User" WHERE id = ?', subjectUserId);
+      if (!targetUser) {
+        res.status(400).json({ error: 'Referenced user was not found.' });
+        return;
+      }
+    }
+
     const result = await asyncDb.insert(
       `INSERT INTO "Document" (title, category, file_url, file_size, user_id, lease_id, uploaded_by)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       String(title).trim(),
-      String(category),
+      categoryStr,
       String(file_url).trim(),
       file_size ? String(file_size) : '320 KB',
       subjectUserId,
@@ -3148,15 +3450,30 @@ apiRouter.post(
   asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const { lease_id, issue_date, due_date, amount, description, status } = req.body ?? {};
-    const leaseId = Number(lease_id);
-    if (!leaseId || !(await canAccessLease(user, leaseId))) {
+    const leaseId = parsePositiveIntId(lease_id);
+    if (!leaseId) {
+      res.status(400).json({ error: 'Valid lease_id is required.' });
+      return;
+    }
+    if (!(await canAccessLease(user, leaseId))) {
       res.status(403).json({ error: 'Access denied to this lease.' });
       return;
     }
 
     const amt = Number(amount);
-    if (!due_date || !description || !Number.isFinite(amt) || amt <= 0) {
-      res.status(400).json({ error: 'Due date, description, and a positive amount are required.' });
+    const dueStr = typeof due_date === 'string' ? due_date.trim() : '';
+    const issueStr =
+      issue_date !== undefined && issue_date !== null && String(issue_date).trim() !== ''
+        ? String(issue_date).trim()
+        : new Date().toISOString().slice(0, 10);
+    const invStatus = status !== undefined && String(status).trim() !== '' ? String(status).trim() : 'Pending';
+
+    if (!parseYMD(dueStr) || !parseYMD(issueStr) || !description || !Number.isFinite(amt) || amt <= 0) {
+      res.status(400).json({ error: 'Valid dates, description, and a positive amount are required.' });
+      return;
+    }
+    if (!INVOICE_STATUSES.has(invStatus)) {
+      res.status(400).json({ error: 'Invalid invoice status.' });
       return;
     }
 
@@ -3170,36 +3487,57 @@ apiRouter.post(
       return;
     }
 
-    const invNumber = `INV-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
-    const today = new Date().toISOString().slice(0, 10);
+    const { invId, invNumber } = await asyncDb.transaction(
+      async (tx) => {
+        const year = new Date().getFullYear();
+        let chosenNumber = '';
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const suffix =
+            attempt < 5
+              ? String(crypto.randomInt(1000, 10000))
+              : crypto.randomBytes(3).toString('hex').toUpperCase();
+          const candidate = `INV-${year}-${suffix}`;
+          const exists = await tx.get(
+            'SELECT 1 FROM "Invoice" WHERE invoice_number = ? LIMIT 1',
+            candidate
+          );
+          if (!exists) {
+            chosenNumber = candidate;
+            break;
+          }
+        }
+        if (!chosenNumber) {
+          throw new Error('Failed to generate unique invoice number.');
+        }
 
-    const invId = await asyncDb.transaction(async (tx) => {
-      const ins = await tx.insert(
-        `INSERT INTO "Invoice" (lease_id, invoice_number, issue_date, due_date, amount, paid_amount, description, status)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
-        leaseId,
-        invNumber,
-        issue_date || today,
-        String(due_date),
-        amt,
-        String(description).trim(),
-        status || 'Pending'
-      );
+        const ins = await tx.insert(
+          `INSERT INTO "Invoice" (lease_id, invoice_number, issue_date, due_date, amount, paid_amount, description, status)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+          leaseId,
+          chosenNumber,
+          issueStr,
+          dueStr,
+          amt,
+          String(description).trim(),
+          invStatus
+        );
 
-      const id = Number(ins.lastInsertRowid);
-      await createNotification(
-        {
-          recipientId: lease.tenant_id,
-          title: `New Invoice Issued (${invNumber})`,
-          body: `Invoice for $${amt.toLocaleString()} (${String(description).trim()}) is due on ${due_date}.`,
-          category: 'Financial',
-          relatedEntityType: 'Invoice',
-          relatedEntityId: id,
-        },
-        tx
-      );
-      return id;
-    });
+        const id = Number(ins.lastInsertRowid);
+        await createNotification(
+          {
+            recipientId: lease.tenant_id,
+            title: `New Invoice Issued (${chosenNumber})`,
+            body: `Invoice for $${amt.toLocaleString()} (${String(description).trim()}) is due on ${dueStr}.`,
+            category: 'Financial',
+            relatedEntityType: 'Invoice',
+            relatedEntityId: id,
+          },
+          tx
+        );
+        return { invId: id, invNumber: chosenNumber };
+      },
+      { immediate: true }
+    );
 
     await logAudit({
       actorId: user.id,
@@ -3268,19 +3606,31 @@ apiRouter.post(
   asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const { invoice_id, amount, payment_method, transaction_ref, payment_date, notes } = req.body ?? {};
-    const invoiceId = Number(invoice_id);
-    if (!invoiceId || !(await canAccessInvoice(user, invoiceId))) {
+    const invoiceId = parsePositiveIntId(invoice_id);
+    if (!invoiceId) {
+      res.status(400).json({ error: 'Valid invoice_id is required.' });
+      return;
+    }
+    if (!(await canAccessInvoice(user, invoiceId))) {
       res.status(403).json({ error: 'Access denied to this invoice.' });
       return;
     }
 
-    if (!transaction_ref || !payment_method) {
-      res.status(400).json({ error: 'Payment method and external transaction reference are required.' });
+    const methodStr = typeof payment_method === 'string' ? payment_method.trim() : '';
+    if (!transaction_ref || !PAYMENT_METHODS.has(methodStr)) {
+      res.status(400).json({ error: 'Valid payment method and external transaction reference are required.' });
       return;
     }
 
     const amt = Number(amount);
-    const payDate = payment_date || new Date().toISOString().slice(0, 10);
+    const payDate =
+      payment_date !== undefined && payment_date !== null && String(payment_date).trim() !== ''
+        ? String(payment_date).trim()
+        : new Date().toISOString().slice(0, 10);
+    if (!parseYMD(payDate)) {
+      res.status(400).json({ error: 'Payment date must be a valid YYYY-MM-DD date.' });
+      return;
+    }
 
     const { paymentId, invoiceNumber } = await asyncDb.transaction(
       async (tx) => {
@@ -3393,15 +3743,33 @@ apiRouter.post(
   asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const { property_id, entry_date, entry_type, category, amount, description } = req.body ?? {};
-    const propId = Number(property_id);
-    if (!propId || !(await canManageProperty(user, propId))) {
+    const propId = parsePositiveIntId(property_id);
+    if (!propId) {
+      res.status(400).json({ error: 'Valid property_id is required.' });
+      return;
+    }
+    if (!(await canManageProperty(user, propId))) {
       res.status(403).json({ error: 'Access denied to this property.' });
       return;
     }
 
     const amt = Number(amount);
-    if (!entry_type || !category || !description || !Number.isFinite(amt) || amt <= 0) {
-      res.status(400).json({ error: 'Entry type, category, description, and positive amount are required.' });
+    const entryTypeStr = typeof entry_type === 'string' ? entry_type.trim() : '';
+    const categoryStr = typeof category === 'string' ? category.trim() : '';
+    const entryDateStr =
+      entry_date !== undefined && entry_date !== null && String(entry_date).trim() !== ''
+        ? String(entry_date).trim()
+        : new Date().toISOString().slice(0, 10);
+
+    if (
+      !LEDGER_ENTRY_TYPES.has(entryTypeStr) ||
+      !LEDGER_CATEGORIES.has(categoryStr) ||
+      !parseYMD(entryDateStr) ||
+      !description ||
+      !Number.isFinite(amt) ||
+      amt <= 0
+    ) {
+      res.status(400).json({ error: 'Valid entry type, category, date, description, and positive amount are required.' });
       return;
     }
 
@@ -3409,9 +3777,9 @@ apiRouter.post(
       `INSERT INTO "LedgerEntry" (property_id, entry_date, entry_type, category, amount, description)
        VALUES (?, ?, ?, ?, ?, ?)`,
       propId,
-      entry_date || new Date().toISOString().slice(0, 10),
-      String(entry_type),
-      String(category),
+      entryDateStr,
+      entryTypeStr,
+      categoryStr,
       amt,
       String(description).trim()
     );
@@ -3568,10 +3936,20 @@ apiRouter.post(
 
     const { unit_id, tenant_id, title, description, category, priority, attachment_url, attachment_name } =
       req.body ?? {};
-    const unitId = Number(unit_id);
+    const unitId = parsePositiveIntId(unit_id);
+    const ticketCategory = category !== undefined && String(category).trim() !== '' ? String(category).trim() : 'General';
+    const ticketPriority = priority !== undefined && String(priority).trim() !== '' ? String(priority).trim() : 'Medium';
 
     if (!unitId || !title || !description) {
-      res.status(400).json({ error: 'Unit, title, and description are required.' });
+      res.status(400).json({ error: 'Valid unit_id, title, and description are required.' });
+      return;
+    }
+    if (!TICKET_CATEGORIES.has(ticketCategory)) {
+      res.status(400).json({ error: 'Invalid maintenance category.' });
+      return;
+    }
+    if (!TICKET_PRIORITIES.has(ticketPriority)) {
+      res.status(400).json({ error: 'Invalid ticket priority.' });
       return;
     }
 
@@ -3591,8 +3969,18 @@ apiRouter.post(
         res.status(403).json({ error: 'Access denied to this unit.' });
         return;
       }
-      if (tenant_id) {
-        resolvedTenantId = Number(tenant_id);
+      const parsedTenantId = parseOptionalPositiveIntId(tenant_id);
+      if (!parsedTenantId.ok) {
+        res.status(400).json({ error: 'Invalid tenant_id.' });
+        return;
+      }
+      if (parsedTenantId.value !== null) {
+        const tenantRow = await asyncDb.get('SELECT id FROM "User" WHERE id = ?', parsedTenantId.value);
+        if (!tenantRow) {
+          res.status(400).json({ error: 'Referenced tenant was not found.' });
+          return;
+        }
+        resolvedTenantId = parsedTenantId.value;
       } else {
         const lease = await asyncDb.get<{ tenant_id: number }>(
           `SELECT tenant_id FROM "Lease" WHERE unit_id = ? AND status IN ('Active', 'Expiring Soon') LIMIT 1`,
@@ -3616,57 +4004,79 @@ apiRouter.post(
       return;
     }
 
-    const ticketNumber = `MNT-${new Date().getFullYear()}-${String(Math.floor(100 + Math.random() * 900))}`;
+    const { ticketId, ticketNumber } = await asyncDb.transaction(
+      async (tx) => {
+        const year = new Date().getFullYear();
+        let chosenNumber = '';
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const suffix =
+            attempt < 5
+              ? String(crypto.randomInt(100, 1000))
+              : crypto.randomBytes(3).toString('hex').toUpperCase();
+          const candidate = `MNT-${year}-${suffix}`;
+          const exists = await tx.get(
+            'SELECT 1 FROM "MaintenanceTicket" WHERE ticket_number = ? LIMIT 1',
+            candidate
+          );
+          if (!exists) {
+            chosenNumber = candidate;
+            break;
+          }
+        }
+        if (!chosenNumber) {
+          throw new Error('Failed to generate unique ticket number.');
+        }
 
-    const ticketId = await asyncDb.transaction(async (tx) => {
-      const ins = await tx.insert(
-        `INSERT INTO "MaintenanceTicket" (unit_id, tenant_id, ticket_number, title, description, category, priority, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'Open')`,
-        unitId,
-        resolvedTenantId,
-        ticketNumber,
-        String(title).trim(),
-        String(description).trim(),
-        category || 'General',
-        priority || 'Medium'
-      );
-      const id = Number(ins.lastInsertRowid);
+        const ins = await tx.insert(
+          `INSERT INTO "MaintenanceTicket" (unit_id, tenant_id, ticket_number, title, description, category, priority, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'Open')`,
+          unitId,
+          resolvedTenantId,
+          chosenNumber,
+          String(title).trim(),
+          String(description).trim(),
+          ticketCategory,
+          ticketPriority
+        );
+        const id = Number(ins.lastInsertRowid);
 
-      await tx.run(
-        `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
-         VALUES (?, ?, NULL, 'Open', ?)`,
-        id,
-        user.id,
-        `Ticket submitted by ${user.full_name}.`
-      );
-
-      if (attachment_url && isSafeUrl(String(attachment_url))) {
         await tx.run(
-          `INSERT INTO "TicketAttachment" (ticket_id, uploaded_by, file_name, file_url, file_type)
-           VALUES (?, ?, ?, ?, 'image/jpeg')`,
+          `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
+           VALUES (?, ?, NULL, 'Open', ?)`,
           id,
           user.id,
-          attachment_name ? String(attachment_name).trim() : 'attachment.jpg',
-          String(attachment_url).trim()
+          `Ticket submitted by ${user.full_name}.`
         );
-      }
 
-      if (unitInfo.manager_id && unitInfo.manager_id !== user.id) {
-        await createNotification(
-          {
-            recipientId: unitInfo.manager_id,
-            title: `New Maintenance Ticket (${ticketNumber})`,
-            body: `${String(title).trim()} at ${unitInfo.property_name} · Unit ${unitInfo.unit_number}.`,
-            category: 'Maintenance',
-            relatedEntityType: 'MaintenanceTicket',
-            relatedEntityId: id,
-          },
-          tx
-        );
-      }
+        if (attachment_url && isSafeUrl(String(attachment_url))) {
+          await tx.run(
+            `INSERT INTO "TicketAttachment" (ticket_id, uploaded_by, file_name, file_url, file_type)
+             VALUES (?, ?, ?, ?, 'image/jpeg')`,
+            id,
+            user.id,
+            attachment_name ? String(attachment_name).trim() : 'attachment.jpg',
+            String(attachment_url).trim()
+          );
+        }
 
-      return id;
-    });
+        if (unitInfo.manager_id && unitInfo.manager_id !== user.id) {
+          await createNotification(
+            {
+              recipientId: unitInfo.manager_id,
+              title: `New Maintenance Ticket (${chosenNumber})`,
+              body: `${String(title).trim()} at ${unitInfo.property_name} · Unit ${unitInfo.unit_number}.`,
+              category: 'Maintenance',
+              relatedEntityType: 'MaintenanceTicket',
+              relatedEntityId: id,
+            },
+            tx
+          );
+        }
+
+        return { ticketId: id, ticketNumber: chosenNumber };
+      },
+      { immediate: true }
+    );
 
     await logAudit({
       actorId: user.id,
@@ -3685,8 +4095,20 @@ apiRouter.patch(
   requireAuth,
   requireRole('Admin', 'Property Owner', 'Property Manager'),
   asyncHandler(async (req: Request, res: Response) => {
-    const ticketId = Number(req.params.id);
+    const ticketId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!ticketId) {
+      res.status(400).json({ error: 'Invalid ticket ID.' });
+      return;
+    }
+    if (req.body?.status !== undefined && !TICKET_STATUSES.has(String(req.body.status))) {
+      res.status(400).json({ error: 'Invalid ticket status.' });
+      return;
+    }
+    if (req.body?.priority !== undefined && !TICKET_PRIORITIES.has(String(req.body.priority))) {
+      res.status(400).json({ error: 'Invalid ticket priority.' });
+      return;
+    }
 
     const result = await asyncDb.transaction(
       async (tx) => {
@@ -3763,10 +4185,20 @@ apiRouter.post(
   '/tickets/:id/attachments',
   requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    const ticketId = Number(req.params.id);
+    const ticketId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!ticketId) {
+      res.status(400).json({ error: 'Invalid ticket ID.' });
+      return;
+    }
     if (!(await canAccessTicket(user, ticketId))) {
       res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const ticketExists = await asyncDb.get('SELECT id FROM "MaintenanceTicket" WHERE id = ?', ticketId);
+    if (!ticketExists) {
+      res.status(404).json({ error: 'Ticket not found.' });
       return;
     }
 
@@ -3783,7 +4215,7 @@ apiRouter.post(
       user.id,
       String(file_name).trim(),
       String(file_url).trim(),
-      file_type || 'image/jpeg'
+      file_type ? String(file_type).trim() : 'image/jpeg'
     );
 
     res.status(201).json({ id: Number(ins.lastInsertRowid) });
@@ -3843,10 +4275,14 @@ apiRouter.post(
   asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const { ticket_id, contractor_id, scope_of_work, scheduled_date, estimated_cost } = req.body ?? {};
-    const ticketId = Number(ticket_id);
-    const contractorId = Number(contractor_id);
+    const ticketId = parsePositiveIntId(ticket_id);
+    const contractorId = parsePositiveIntId(contractor_id);
 
-    if (!ticketId || !(await canAccessTicket(user, ticketId))) {
+    if (!ticketId || !contractorId) {
+      res.status(400).json({ error: 'Valid ticket_id and contractor_id are required.' });
+      return;
+    }
+    if (!(await canAccessTicket(user, ticketId))) {
       res.status(403).json({ error: 'Access denied to this ticket.' });
       return;
     }
@@ -3860,8 +4296,18 @@ apiRouter.post(
       res.status(400).json({ error: 'Valid contractor is required.' });
       return;
     }
-    if (!scope_of_work || !scheduled_date) {
-      res.status(400).json({ error: 'Scope of work and scheduled date are required.' });
+
+    const schedStr = typeof scheduled_date === 'string' ? scheduled_date.trim() : '';
+    const estCostNum =
+      estimated_cost !== undefined && estimated_cost !== null && String(estimated_cost).trim() !== ''
+        ? Number(estimated_cost)
+        : 0;
+    if (!scope_of_work || !parseYMD(schedStr)) {
+      res.status(400).json({ error: 'Scope of work and valid YYYY-MM-DD scheduled date are required.' });
+      return;
+    }
+    if (!Number.isFinite(estCostNum) || estCostNum < 0) {
+      res.status(400).json({ error: 'Estimated cost must be a valid non-negative number.' });
       return;
     }
 
@@ -3870,49 +4316,72 @@ apiRouter.post(
       res.status(404).json({ error: 'Ticket not found.' });
       return;
     }
-    const woNumber = `WO-${new Date().getFullYear()}-${String(Math.floor(100 + Math.random() * 900))}`;
     const nowTs = nowUtcSql();
 
-    const woId = await asyncDb.transaction(async (tx) => {
-      const ins = await tx.insert(
-        `INSERT INTO "WorkOrder" (ticket_id, contractor_id, assigned_by, work_order_number, scope_of_work, scheduled_date, estimated_cost, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'Assigned')`,
-        ticketId,
-        contractorId,
-        user.id,
-        woNumber,
-        String(scope_of_work).trim(),
-        String(scheduled_date),
-        Number(estimated_cost ?? 0)
-      );
+    const { woId, woNumber } = await asyncDb.transaction(
+      async (tx) => {
+        const year = new Date().getFullYear();
+        let chosenNumber = '';
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const suffix =
+            attempt < 5
+              ? String(crypto.randomInt(100, 1000))
+              : crypto.randomBytes(3).toString('hex').toUpperCase();
+          const candidate = `WO-${year}-${suffix}`;
+          const exists = await tx.get(
+            'SELECT 1 FROM "WorkOrder" WHERE work_order_number = ? LIMIT 1',
+            candidate
+          );
+          if (!exists) {
+            chosenNumber = candidate;
+            break;
+          }
+        }
+        if (!chosenNumber) {
+          throw new Error('Failed to generate unique work order number.');
+        }
 
-      const id = Number(ins.lastInsertRowid);
-      if (ticket.status === 'Open' || ticket.status === 'In Review') {
-        await tx.run(`UPDATE "MaintenanceTicket" SET status = 'Assigned', updated_at = ? WHERE id = ?`, nowTs, ticketId);
-        await tx.run(
-          `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
-           VALUES (?, ?, ?, 'Assigned', ?)`,
+        const ins = await tx.insert(
+          `INSERT INTO "WorkOrder" (ticket_id, contractor_id, assigned_by, work_order_number, scope_of_work, scheduled_date, estimated_cost, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'Assigned')`,
           ticketId,
+          contractorId,
           user.id,
-          ticket.status,
-          `Assigned Work Order ${woNumber} to ${contractor.full_name}.`
+          chosenNumber,
+          String(scope_of_work).trim(),
+          schedStr,
+          estCostNum
         );
-      }
 
-      await createNotification(
-        {
-          recipientId: contractorId,
-          title: `New Work Order Assigned (${woNumber})`,
-          body: `Scheduled for ${scheduled_date}: ${String(scope_of_work).trim()}`,
-          category: 'Maintenance',
-          relatedEntityType: 'WorkOrder',
-          relatedEntityId: id,
-        },
-        tx
-      );
+        const id = Number(ins.lastInsertRowid);
+        if (ticket.status === 'Open' || ticket.status === 'In Review') {
+          await tx.run(`UPDATE "MaintenanceTicket" SET status = 'Assigned', updated_at = ? WHERE id = ?`, nowTs, ticketId);
+          await tx.run(
+            `INSERT INTO "TicketStatusHistory" (ticket_id, changed_by, from_status, to_status, note)
+             VALUES (?, ?, ?, 'Assigned', ?)`,
+            ticketId,
+            user.id,
+            ticket.status,
+            `Assigned Work Order ${chosenNumber} to ${contractor.full_name}.`
+          );
+        }
 
-      return id;
-    });
+        await createNotification(
+          {
+            recipientId: contractorId,
+            title: `New Work Order Assigned (${chosenNumber})`,
+            body: `Scheduled for ${schedStr}: ${String(scope_of_work).trim()}`,
+            category: 'Maintenance',
+            relatedEntityType: 'WorkOrder',
+            relatedEntityId: id,
+          },
+          tx
+        );
+
+        return { woId: id, woNumber: chosenNumber };
+      },
+      { immediate: true }
+    );
 
     await logAudit({
       actorId: user.id,
@@ -3931,9 +4400,26 @@ apiRouter.patch(
   requireAuth,
   requireRole('Admin', 'Property Owner', 'Property Manager', 'Contractor'),
   asyncHandler(async (req: Request, res: Response) => {
-    const woId = Number(req.params.id);
+    const woId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!woId) {
+      res.status(400).json({ error: 'Invalid work order ID.' });
+      return;
+    }
+
     const { status, actual_cost, completion_notes } = req.body ?? {};
+    if (status !== undefined && !WORK_ORDER_STATUSES.has(String(status))) {
+      res.status(400).json({ error: 'Invalid work order status.' });
+      return;
+    }
+    const actualCostNum =
+      actual_cost !== undefined && actual_cost !== null && String(actual_cost).trim() !== ''
+        ? Number(actual_cost)
+        : undefined;
+    if (actualCostNum !== undefined && (!Number.isFinite(actualCostNum) || actualCostNum < 0)) {
+      res.status(400).json({ error: 'Actual cost must be a valid non-negative number.' });
+      return;
+    }
 
     const result = await asyncDb.transaction(
       async (tx) => {
@@ -3976,7 +4462,7 @@ apiRouter.patch(
         await tx.run(
           `UPDATE "WorkOrder" SET status = ?, actual_cost = ?, completion_notes = ?, completed_at = ? WHERE id = ?`,
           nextStatus,
-          actual_cost !== undefined ? Number(actual_cost) : wo.actual_cost,
+          actualCostNum ?? wo.actual_cost,
           completion_notes !== undefined ? String(completion_notes).trim() : wo.completion_notes,
           completedAt,
           woId
@@ -4060,7 +4546,11 @@ apiRouter.patch(
   '/notifications/:id/read',
   requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    const notifId = Number(req.params.id);
+    const notifId = parsePositiveIntId(req.params.id);
+    if (!notifId) {
+      res.status(400).json({ error: 'Invalid notification ID.' });
+      return;
+    }
     const updated = await markNotificationReadForUser(notifId, req.authUser!.id);
     if (!updated) {
       res.status(404).json({ error: 'Notification not found.' });
@@ -4120,9 +4610,20 @@ apiRouter.post(
       return;
     }
 
-    const propId = property_id ? Number(property_id) : null;
+    const parsedPropId = parseOptionalPositiveIntId(property_id);
+    if (!parsedPropId.ok) {
+      res.status(400).json({ error: 'Invalid property_id.' });
+      return;
+    }
+    const propId = parsedPropId.value;
     if (propId && !(await canAccessProperty(user, propId))) {
       res.status(403).json({ error: 'Access denied to the referenced property.' });
+      return;
+    }
+
+    const parsedRelatedEntityId = parseOptionalPositiveIntId(related_entity_id);
+    if (!parsedRelatedEntityId.ok) {
+      res.status(400).json({ error: 'Invalid related_entity_id.' });
       return;
     }
 
@@ -4133,8 +4634,8 @@ apiRouter.post(
         propId,
         user.id,
         String(subject).trim(),
-        related_entity_type || '',
-        related_entity_id ? Number(related_entity_id) : null
+        related_entity_type ? String(related_entity_type).trim() : '',
+        parsedRelatedEntityId.value
       );
       const id = Number(ins.lastInsertRowid);
 
@@ -4176,8 +4677,12 @@ apiRouter.post(
   '/threads/:id/messages',
   requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    const threadId = Number(req.params.id);
+    const threadId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!threadId) {
+      res.status(400).json({ error: 'Invalid thread ID.' });
+      return;
+    }
     if (!(await canAccessThread(user, threadId))) {
       res.status(403).json({ error: 'Access denied.' });
       return;
@@ -4209,13 +4714,22 @@ apiRouter.patch(
   '/threads/:id/status',
   requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    const threadId = Number(req.params.id);
+    const threadId = parsePositiveIntId(req.params.id);
     const user = req.authUser!;
+    if (!threadId) {
+      res.status(400).json({ error: 'Invalid thread ID.' });
+      return;
+    }
     if (!(await canAccessThread(user, threadId))) {
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
-    const status = req.body?.status === 'Resolved' ? 'Resolved' : 'Open';
+    const rawStatus = req.body?.status;
+    if (rawStatus !== undefined && rawStatus !== 'Open' && rawStatus !== 'Resolved') {
+      res.status(400).json({ error: 'Thread status must be Open or Resolved.' });
+      return;
+    }
+    const status = rawStatus === 'Resolved' ? 'Resolved' : 'Open';
     await updateThreadStatus(threadId, status);
     res.json({ ok: true });
   })
@@ -4322,7 +4836,11 @@ apiRouter.patch(
   requireAuth,
   requireRole('Admin'),
   asyncHandler(async (req: Request, res: Response) => {
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
     const existing = await asyncDb.get<any>('SELECT * FROM "User" WHERE id = ?', targetId);
     if (!existing) {
       res.status(404).json({ error: 'User not found.' });
@@ -4345,6 +4863,10 @@ apiRouter.patch(
     }
 
     const nextRoleId = b.role_id !== undefined ? Number(b.role_id) : existing.role_id;
+    if (!Number.isInteger(nextRoleId) || nextRoleId <= 0) {
+      res.status(400).json({ error: 'Invalid role_id.' });
+      return;
+    }
     const roleExists = await asyncDb.get('SELECT id FROM "Role" WHERE id = ?', nextRoleId);
     if (!roleExists) {
       res.status(400).json({ error: 'Selected role was not found.' });
@@ -4379,7 +4901,11 @@ apiRouter.post(
   requireAuth,
   requireRole('Admin'),
   asyncHandler(async (req: Request, res: Response) => {
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
     const target = await asyncDb.get<{
       id: number;
       email: string;
@@ -4445,7 +4971,11 @@ apiRouter.post(
   requireAuth,
   requireRole('Admin'),
   asyncHandler(async (req: Request, res: Response) => {
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
     const target = await asyncDb.get<{
       id: number;
       email: string;
@@ -4504,7 +5034,11 @@ apiRouter.patch(
   requireAuth,
   requireRole('Admin'),
   asyncHandler(async (req: Request, res: Response) => {
-    const roleId = Number(req.params.id);
+    const roleId = parsePositiveIntId(req.params.id);
+    if (!roleId) {
+      res.status(400).json({ error: 'Invalid role ID.' });
+      return;
+    }
     const existing = await asyncDb.get<any>('SELECT * FROM "Role" WHERE id = ?', roleId);
     if (!existing) {
       res.status(404).json({ error: 'Role not found.' });
@@ -4541,7 +5075,12 @@ apiRouter.use((err: unknown, _req: Request, res: Response, _next: NextFunction) 
     res.status(err.statusCode).json({ error: err.message });
     return;
   }
-  console.error('[PropRent API Error]', err);
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  console.error(
+    `[PropRent API Error]${code ? ` (${code})` : ''}`,
+    sanitizePgErrorMessage(err)
+  );
   if (!res.headersSent) {
     res.status(500).json({ error: 'Internal server error.' });
   }

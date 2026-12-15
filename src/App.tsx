@@ -1,5 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+} from 'react-router-dom';
+import {
   Bell,
   Building2,
   CreditCard,
@@ -14,7 +22,11 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { apiRequest, setAuthToken } from './api/client.ts';
+import {
+  apiRequest,
+  setAuthToken,
+  setOnUnauthorizedListener,
+} from './api/client.ts';
 import { AdministrationView } from './components/AdministrationView.tsx';
 import { CommunicationView } from './components/CommunicationView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
@@ -92,6 +104,36 @@ const NAV_ITEMS: NavItem[] = [
   },
 ];
 
+const PROTECTED_PATH_PREFIXES: NavSection[] = [
+  'dashboard',
+  'properties',
+  'tenants',
+  'leases',
+  'financials',
+  'maintenance',
+  'communication',
+  'administration',
+];
+
+function sectionFromPathname(pathname: string): NavSection {
+  const seg = pathname.replace(/^\/+/, '').split('/')[0] as NavSection;
+  if (PROTECTED_PATH_PREFIXES.includes(seg)) {
+    return seg;
+  }
+  return 'dashboard';
+}
+
+function isProtectedPathAllowedForRole(
+  targetPath: string | undefined,
+  role: RoleName
+): boolean {
+  if (!targetPath || !targetPath.startsWith('/')) return false;
+  const cleanPathname = targetPath.split('?')[0];
+  const seg = cleanPathname.replace(/^\/+/, '').split('/')[0] as NavSection;
+  const nav = NAV_ITEMS.find((item) => item.id === seg);
+  return nav ? nav.roles.includes(role) : false;
+}
+
 export interface PendingInvite {
   token: string;
   email: string;
@@ -127,18 +169,126 @@ function consumeInviteFromLocationHash(): PendingInvite | null {
   return { token, email };
 }
 
+function RequireRoleRoute({
+  user,
+  roles,
+  children,
+}: {
+  user: AuthUser;
+  roles: RoleName[];
+  children: React.ReactNode;
+}) {
+  if (!roles.includes(user.role_name)) {
+    return <Navigate to="/dashboard" replace />;
+  }
+  return <>{children}</>;
+}
+
+function PropertiesRoute({ user }: { user: AuthUser }) {
+  const { propertyId } = useParams<{ propertyId?: string }>();
+  const navigate = useNavigate();
+  const parsed = propertyId ? Number(propertyId) : null;
+  const validId = parsed !== null && Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+
+  return (
+    <PropertiesView
+      user={user}
+      initialPropertyId={validId}
+      onSelectPropertyId={(nextId) => {
+        navigate(nextId ? `/properties/${nextId}` : '/properties');
+      }}
+    />
+  );
+}
+
+function PublicDetailsRoute({
+  onOpenLogin,
+  onNavigateRoute,
+}: {
+  onOpenLogin: (mode?: 'signin' | 'activate') => void;
+  onNavigateRoute: (page: 'home' | 'listings' | 'details', propertyId?: number | null) => void;
+}) {
+  const { propertyId } = useParams<{ propertyId?: string }>();
+  const parsed = propertyId ? Number(propertyId) : null;
+  if (parsed === null || !Number.isInteger(parsed) || parsed <= 0) {
+    return <Navigate to="/listings" replace />;
+  }
+  return (
+    <PublicPortalView
+      initialPage="details"
+      initialPropertyId={parsed}
+      onOpenLogin={onOpenLogin}
+      onNavigateRoute={onNavigateRoute}
+    />
+  );
+}
+
 export default function App() {
   const { lang, dir, toggleLang, t, trValue } = useI18n();
+  const location = useLocation();
+  const navigate = useNavigate();
+
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [pendingInvite, setPendingInvite] = useState<PendingInvite | null>(() =>
     consumeInviteFromLocationHash()
   );
-  const [showLogin, setShowLogin] = useState<boolean>(() => pendingInvite !== null);
-  const [loginMode, setLoginMode] = useState<'signin' | 'activate'>('signin');
-  const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
-  const [navPropertyId, setNavPropertyId] = useState<number | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState<number>(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Restore authenticated session across browser reloads via HttpOnly cookie (/api/auth/me)
+  useEffect(() => {
+    let active = true;
+    const bootstrapSession = async () => {
+      if (pendingInvite) {
+        if (active) {
+          setAuthChecking(false);
+          if (location.pathname !== '/activate') {
+            navigate('/activate', { replace: true });
+          }
+        }
+        return;
+      }
+
+      try {
+        const res = await apiRequest<{ user: AuthUser; unreadNotifications: number }>('/auth/me');
+        if (!active) return;
+        setUser(res.user);
+        setUnreadNotifications(res.unreadNotifications || 0);
+      } catch {
+        if (!active) return;
+        setAuthToken(null);
+        setUser(null);
+        setUnreadNotifications(0);
+      } finally {
+        if (active) {
+          setAuthChecking(false);
+        }
+      }
+    };
+
+    void bootstrapSession();
+    return () => {
+      active = false;
+    };
+    // Run once on initial mount to rehydrate session before rendering route views
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Redirect to login cleanly if an active session expires during use
+  useEffect(() => {
+    setOnUnauthorizedListener(() => {
+      setAuthToken(null);
+      setUser(null);
+      setUnreadNotifications(0);
+      const from = location.pathname + location.search;
+      navigate('/login', {
+        replace: true,
+        state: from && from !== '/login' ? { from } : undefined,
+      });
+    });
+    return () => setOnUnauthorizedListener(null);
+  }, [location.pathname, location.search, navigate]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -146,13 +296,14 @@ export default function App() {
       if (invite) {
         setAuthToken(null);
         setUser(null);
+        setUnreadNotifications(0);
         setPendingInvite(invite);
-        setShowLogin(true);
+        navigate('/activate', { replace: true });
       }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+  }, [navigate]);
 
   const refreshUnreadCount = useCallback(async () => {
     if (!user) return;
@@ -165,10 +316,10 @@ export default function App() {
   }, [user]);
 
   useEffect(() => {
-    if (user) {
+    if (user && !authChecking) {
       refreshUnreadCount();
     }
-  }, [user, refreshUnreadCount]);
+  }, [user, authChecking, refreshUnreadCount]);
 
   const handleSignOut = async () => {
     try {
@@ -179,44 +330,162 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setPendingInvite(null);
-    setLoginMode('signin');
-    setShowLogin(false);
-    setActiveSection('dashboard');
-    setNavPropertyId(null);
+    setUnreadNotifications(0);
+    setMobileMenuOpen(false);
+    navigate('/', { replace: true });
   };
 
-  if (!user) {
-    if (showLogin) {
-      return (
-        <LoginView
-          initialInvite={pendingInvite}
-          initialMode={pendingInvite ? 'activate' : loginMode}
-          onInviteConsumed={() => setPendingInvite(null)}
-          onAuthenticated={(authUser) => {
-            setUser(authUser);
-            setPendingInvite(null);
-            setLoginMode('signin');
-            setShowLogin(false);
-            setActiveSection('dashboard');
-          }}
-          onBackToPublic={() => {
-            setPendingInvite(null);
-            setLoginMode('signin');
-            setShowLogin(false);
-          }}
-        />
-      );
+  const handleAuthenticated = (authUser: AuthUser) => {
+    setUser(authUser);
+    setPendingInvite(null);
+    const requestedFrom = (location.state as { from?: string } | null)?.from;
+    const destination = isProtectedPathAllowedForRole(requestedFrom, authUser.role_name)
+      ? requestedFrom!
+      : '/dashboard';
+    navigate(destination, { replace: true });
+  };
+
+  const handleOpenLogin = (mode: 'signin' | 'activate' = 'signin') => {
+    navigate(mode === 'activate' ? '/activate' : '/login');
+  };
+
+  const handlePublicNavigateRoute = (
+    page: 'home' | 'listings' | 'details',
+    propertyId?: number | null
+  ) => {
+    if (page === 'home') {
+      navigate('/');
+    } else if (page === 'listings') {
+      navigate('/listings');
+    } else if (page === 'details' && propertyId) {
+      navigate(`/listings/${propertyId}`);
     }
+  };
+
+  if (authChecking) {
     return (
-      <PublicPortalView
-        onOpenLogin={(mode = 'signin') => {
-          setLoginMode(mode);
-          setShowLogin(true);
-        }}
-      />
+      <div className="min-h-screen bg-[#F7F5F0] flex flex-col items-center justify-center p-6 text-[#0B162C]">
+        <div className="flex items-center gap-3 mb-4">
+          <div className="w-10 h-10 rounded-xl bg-[#0B162C] flex items-center justify-center shadow-sm">
+            <Building2 className="w-5 h-5 text-white" />
+          </div>
+          <span className="text-xl font-bold tracking-tight">{t('brand')}</span>
+        </div>
+        <div className="w-6 h-6 border-2 border-[#0B162C]/20 border-t-[#0B162C] rounded-full animate-spin" />
+      </div>
     );
   }
 
+  if (!user) {
+    const loginFallbackState = PROTECTED_PATH_PREFIXES.includes(
+      location.pathname.replace(/^\/+/, '').split('/')[0] as NavSection
+    )
+      ? { from: location.pathname + location.search }
+      : undefined;
+
+    return (
+      <Routes>
+        <Route
+          path="/"
+          element={
+            <PublicPortalView
+              initialPage="home"
+              onOpenLogin={handleOpenLogin}
+              onNavigateRoute={handlePublicNavigateRoute}
+            />
+          }
+        />
+        <Route
+          path="/listings"
+          element={
+            <PublicPortalView
+              initialPage="listings"
+              onOpenLogin={handleOpenLogin}
+              onNavigateRoute={handlePublicNavigateRoute}
+            />
+          }
+        />
+        <Route
+          path="/listings/:propertyId"
+          element={
+            <PublicDetailsRoute
+              onOpenLogin={handleOpenLogin}
+              onNavigateRoute={handlePublicNavigateRoute}
+            />
+          }
+        />
+        <Route
+          path="/login"
+          element={
+            <LoginView
+              initialInvite={pendingInvite}
+              initialMode={pendingInvite ? 'activate' : 'signin'}
+              onInviteConsumed={() => setPendingInvite(null)}
+              onAuthenticated={handleAuthenticated}
+              onBackToPublic={() => {
+                setPendingInvite(null);
+                navigate('/');
+              }}
+            />
+          }
+        />
+        <Route
+          path="/activate"
+          element={
+            <LoginView
+              initialInvite={pendingInvite}
+              initialMode="activate"
+              onInviteConsumed={() => setPendingInvite(null)}
+              onAuthenticated={handleAuthenticated}
+              onBackToPublic={() => {
+                setPendingInvite(null);
+                navigate('/');
+              }}
+            />
+          }
+        />
+        <Route
+          path="/dashboard"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/properties"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/properties/:propertyId"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/tenants"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/leases"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/financials"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/maintenance"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/communication"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route
+          path="/administration"
+          element={<Navigate to="/login" replace state={loginFallbackState} />}
+        />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    );
+  }
+
+  const activeSection = sectionFromPathname(location.pathname);
   const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(user.role_name));
   const currentNav = visibleNav.find((n) => n.id === activeSection) || visibleNav[0];
 
@@ -229,9 +498,12 @@ export default function App() {
   const handleNavigate = (section: NavSection, entityId?: number) => {
     const allowed = visibleNav.some((n) => n.id === section);
     if (!allowed) return;
-    setNavPropertyId(section === 'properties' && entityId ? entityId : null);
-    setActiveSection(section);
     setMobileMenuOpen(false);
+    if (section === 'properties' && entityId) {
+      navigate(`/properties/${entityId}`);
+    } else {
+      navigate(`/${section}`);
+    }
   };
 
   const closedTranslate = dir === 'rtl' ? 'translate-x-full' : '-translate-x-full';
@@ -369,29 +641,110 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1360px] w-full mx-auto">
-          {activeSection === 'dashboard' && (
-            <DashboardView user={user} onNavigate={handleNavigate} />
-          )}
-          {activeSection === 'properties' && (
-            <PropertiesView user={user} initialPropertyId={navPropertyId} />
-          )}
-          {activeSection === 'tenants' &&
-            (user.role_name === 'Admin' ||
-              user.role_name === 'Property Owner' ||
-              user.role_name === 'Property Manager') && <TenantsEnquiriesView user={user} />}
-          {activeSection === 'leases' && user.role_name !== 'Contractor' && (
-            <LeasesDocumentsView user={user} />
-          )}
-          {activeSection === 'financials' && user.role_name !== 'Contractor' && (
-            <FinancialsView user={user} />
-          )}
-          {activeSection === 'maintenance' && <MaintenanceView user={user} />}
-          {activeSection === 'communication' && (
-            <CommunicationView user={user} onNotificationsChanged={refreshUnreadCount} />
-          )}
-          {activeSection === 'administration' && user.role_name === 'Admin' && (
-            <AdministrationView />
-          )}
+          <Routes>
+            <Route path="/" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/listings/*" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/login" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/activate" element={<Navigate to="/dashboard" replace />} />
+
+            <Route
+              path="/dashboard"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager', 'Tenant', 'Contractor']}
+                >
+                  <DashboardView user={user} onNavigate={handleNavigate} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/properties"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager', 'Tenant']}
+                >
+                  <PropertiesRoute user={user} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/properties/:propertyId"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager', 'Tenant']}
+                >
+                  <PropertiesRoute user={user} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/tenants"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager']}
+                >
+                  <TenantsEnquiriesView user={user} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/leases"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager', 'Tenant']}
+                >
+                  <LeasesDocumentsView user={user} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/financials"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager', 'Tenant']}
+                >
+                  <FinancialsView user={user} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/maintenance"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager', 'Tenant', 'Contractor']}
+                >
+                  <MaintenanceView user={user} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/communication"
+              element={
+                <RequireRoleRoute
+                  user={user}
+                  roles={['Admin', 'Property Owner', 'Property Manager', 'Tenant', 'Contractor']}
+                >
+                  <CommunicationView user={user} onNotificationsChanged={refreshUnreadCount} />
+                </RequireRoleRoute>
+              }
+            />
+            <Route
+              path="/administration"
+              element={
+                <RequireRoleRoute user={user} roles={['Admin']}>
+                  <AdministrationView />
+                </RequireRoleRoute>
+              }
+            />
+            <Route path="*" element={<Navigate to="/dashboard" replace />} />
+          </Routes>
         </main>
       </div>
     </div>

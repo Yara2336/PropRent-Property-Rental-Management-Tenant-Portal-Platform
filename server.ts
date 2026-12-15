@@ -22,6 +22,7 @@ async function startServer() {
   await ensureFirstAdminBootstrap({ port: PORT });
 
   const app = express();
+  app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
 
   app.use((_req, res, next) => {
@@ -29,6 +30,13 @@ async function startServer() {
     next();
   });
   app.use(express.json({ limit: '2mb' }));
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in (err as unknown as Record<string, unknown>)) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    next(err);
+  });
 
   app.use('/api', apiRouter);
 

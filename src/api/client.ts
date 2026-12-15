@@ -1,5 +1,7 @@
-// Session Bearer token held exclusively in memory (never localStorage/sessionStorage)
+// Session Bearer token held exclusively in memory (never localStorage/sessionStorage).
+// Browser session persistence across refresh relies on HttpOnly cookie set by the backend.
 let authToken: string | null = null;
+let unauthorizedListener: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
@@ -7,6 +9,10 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return authToken;
+}
+
+export function setOnUnauthorizedListener(listener: (() => void) | null): void {
+  unauthorizedListener = listener;
 }
 
 export class ApiError extends Error {
@@ -25,6 +31,7 @@ export async function apiRequest<T = any>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
     ...(options.headers as Record<string, string> | undefined),
   };
 
@@ -36,6 +43,7 @@ export async function apiRequest<T = any>(
 
 const res = await fetch(`${API_BASE_URL}/api${path}`, {
     ...options,
+    credentials: options.credentials ?? 'same-origin',
     headers,
   });
 
@@ -55,6 +63,13 @@ const res = await fetch(`${API_BASE_URL}/api${path}`, {
   }
 
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      unauthorizedListener &&
+      !path.startsWith('/auth/')
+    ) {
+      unauthorizedListener();
+    }
     throw new ApiError(
       parsed?.error || `Request failed (${res.status})`,
       res.status,
